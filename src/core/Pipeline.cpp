@@ -185,7 +185,7 @@ Pipeline::Pipeline(
 
     // 10. Descriptor Set Layout (Push Descriptors su Vulkan 1.4)
     std::vector<VkDescriptorSetLayoutBinding> bindings;
-    bindings.reserve(config.includeShadowSamplerBinding ? 2u : 1u);
+    bindings.reserve(1u + (config.includeShadowSamplerBinding ? 1u : 0u) + (config.includeFoliageSamplerBinding ? 1u : 0u));
 
     VkDescriptorSetLayoutBinding uboLayoutBinding{};
     uboLayoutBinding.binding = 0;
@@ -201,6 +201,15 @@ Pipeline::Pipeline(
         shadowSamplerBinding.descriptorCount = 1;
         shadowSamplerBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
         bindings.push_back(shadowSamplerBinding);
+    }
+
+    if (config.includeFoliageSamplerBinding) {
+        VkDescriptorSetLayoutBinding foliageSamplerBinding{};
+        foliageSamplerBinding.binding = 2;
+        foliageSamplerBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        foliageSamplerBinding.descriptorCount = 1;
+        foliageSamplerBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        bindings.push_back(foliageSamplerBinding);
     }
 
     VkDescriptorSetLayoutCreateInfo setLayoutInfo{};

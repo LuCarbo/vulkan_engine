@@ -6,6 +6,7 @@
 #endif
 #define TINYOBJLOADER_IMPLEMENTATION
 #include <tiny_obj_loader.h>
+#include <ufbx.h>
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif
@@ -384,6 +385,26 @@ void buildGridIndices(uint32_t gridSize, std::vector<uint32_t>& outIndices) {
         std::filesystem::path("..") / "assets" / filename,
         std::filesystem::path("..") / ".." / "assets" / filename,
         std::filesystem::path("..") / ".." / ".." / "assets" / filename
+    };
+
+    std::error_code ec;
+    for (const auto& candidate : candidates) {
+        if (!candidate.empty() && std::filesystem::exists(candidate, ec) && !ec) {
+            return candidate;
+        }
+        ec.clear();
+    }
+
+    return {};
+}
+
+[[nodiscard]] std::filesystem::path resolveAssetPath(std::string_view assetPath) {
+    const std::filesystem::path requested(assetPath);
+    const std::array<std::filesystem::path, 4> candidates = {
+        requested,
+        std::filesystem::path("..") / requested,
+        std::filesystem::path("..") / ".." / requested,
+        std::filesystem::path("..") / ".." / ".." / requested
     };
 
     std::error_code ec;
@@ -817,6 +838,90 @@ Mesh Mesh::loadFromObj(
     }
 
     const std::string debugName = "OBJ Mesh (" + resolvedPath.filename().string() + ")";
+    return Mesh(context, vertices, indices, debugName.c_str());
+}
+
+Mesh Mesh::loadFromFbx(
+    const Context& context,
+    std::string_view fbxPath,
+    float scale,
+    const glm::vec3& defaultColor) {
+    const std::filesystem::path resolvedPath = resolveAssetPath(fbxPath);
+    if (resolvedPath.empty()) {
+        std::cerr << "[WARN] FBX file not found ('" << fbxPath
+                  << "'); generating fallback low-poly crystal mesh." << std::endl;
+        return createFallbackCrystal(context, defaultColor);
+    }
+
+    ufbx_load_opts opts{};
+    opts.target_axes = ufbx_axes_right_handed_y_up;
+
+    ufbx_error error{};
+    ufbx_scene* scene = ufbx_load_file(resolvedPath.string().c_str(), &opts, &error);
+    if (scene == nullptr) {
+        std::cerr << "[WARN] Failed to parse FBX '" << resolvedPath.string() << "': "
+                  << (error.description.length > 0 ? error.description.data : "unknown error")
+                  << std::endl;
+        return createFallbackCrystal(context, defaultColor);
+    }
+
+    std::vector<Vertex> vertices;
+    std::vector<uint32_t> indices;
+    std::vector<uint32_t> triIndices;
+
+    for (size_t nodeIdx = 0; nodeIdx < scene->nodes.count; ++nodeIdx) {
+        const ufbx_node* node = scene->nodes.data[nodeIdx];
+        if (node == nullptr || node->mesh == nullptr) {
+            continue;
+        }
+
+        const ufbx_mesh* mesh = node->mesh;
+        if (mesh->faces.count == 0 || mesh->max_face_triangles == 0) {
+            continue;
+        }
+
+        triIndices.resize(static_cast<size_t>(mesh->max_face_triangles) * 3u);
+
+        for (size_t faceIdx = 0; faceIdx < mesh->faces.count; ++faceIdx) {
+            const ufbx_face face = mesh->faces.data[faceIdx];
+            const uint32_t numTris = ufbx_triangulate_face(triIndices.data(), triIndices.size(), mesh, face);
+
+            for (uint32_t corner = 0; corner < numTris * 3u; ++corner) {
+                const uint32_t idx = triIndices[corner];
+                const ufbx_vec3 localPos = ufbx_get_vertex_vec3(&mesh->vertex_position, idx);
+                const ufbx_vec3 worldPos = ufbx_transform_position(&node->geometry_to_world, localPos);
+
+                Vertex vertex{};
+                vertex.pos = {
+                    static_cast<float>(worldPos.x) * scale,
+                    static_cast<float>(worldPos.y) * scale,
+                    static_cast<float>(worldPos.z) * scale
+                };
+                vertex.color = defaultColor;
+
+                if (mesh->vertex_uv.exists) {
+                    const ufbx_vec2 uv = ufbx_get_vertex_vec2(&mesh->vertex_uv, idx);
+                    vertex.uv = {
+                        static_cast<float>(uv.x),
+                        1.0f - static_cast<float>(uv.y)
+                    };
+                }
+
+                indices.push_back(static_cast<uint32_t>(vertices.size()));
+                vertices.push_back(vertex);
+            }
+        }
+    }
+
+    ufbx_free_scene(scene);
+
+    if (vertices.empty() || indices.empty()) {
+        std::cerr << "[WARN] FBX '" << resolvedPath.string()
+                  << "' contained no valid triangles; generating fallback crystal mesh." << std::endl;
+        return createFallbackCrystal(context, defaultColor);
+    }
+
+    const std::string debugName = "FBX Mesh (" + resolvedPath.filename().string() + ")";
     return Mesh(context, vertices, indices, debugName.c_str());
 }
 

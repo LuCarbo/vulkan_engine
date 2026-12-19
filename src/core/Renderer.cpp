@@ -6,12 +6,24 @@
 
 #include <glm/gtc/matrix_transform.hpp>
 
+#ifdef _MSC_VER
+#pragma warning(push, 0)
+#endif
+#define STB_IMAGE_IMPLEMENTATION
+#include <stb_image.h>
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 
 Renderer::Renderer(const Context& context, Window& window, Swapchain& swapchain, const Pipeline& pipeline)
     : m_context(context), m_window(window), m_swapchain(swapchain), m_pipeline(pipeline) {
@@ -54,16 +66,23 @@ Renderer::~Renderer() {
         m_imguiLayer.reset();
     }
 
+    for (auto& natureMesh : m_natureMeshes) {
+        natureMesh.cleanup();
+    }
+    m_natureMeshes.clear();
+
     m_pillarMesh.cleanup();
     m_sanctuaryMesh.cleanup();
-    m_bushMesh.cleanup();
-    m_crimsonTreeMesh.cleanup();
-    m_goldTreeMesh.cleanup();
     m_rockMesh.cleanup();
-    m_treeMesh.cleanup();
     m_waterMesh.cleanup();
     m_terrainMesh.cleanup();
     m_skyDomeMesh.cleanup();
+
+    if (m_foliageSampler != VK_NULL_HANDLE) {
+        vkDestroySampler(m_context.getDevice(), m_foliageSampler, nullptr);
+        m_foliageSampler = VK_NULL_HANDLE;
+    }
+    m_foliageTextureArray.cleanup();
 
     for (auto& ubo : m_uboBuffers) {
         ubo.cleanup();
@@ -235,6 +254,7 @@ void Renderer::createShadowResources() {
     shadowConfig.depthBiasConstantFactor = 1.25f;
     shadowConfig.depthBiasSlopeFactor = 1.75f;
     shadowConfig.includeShadowSamplerBinding = false;
+    shadowConfig.includeFoliageSamplerBinding = true;
     shadowConfig.cullMode = VK_CULL_MODE_BACK_BIT;
     shadowConfig.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     shadowConfig.depthCompareOp = VK_COMPARE_OP_LESS;
@@ -245,7 +265,7 @@ void Renderer::createShadowResources() {
         VK_FORMAT_UNDEFINED,
         VK_FORMAT_D32_SFLOAT,
         "shaders/shadow.vert.spv",
-        "",
+        "shaders/shadow.frag.spv",
         shadowConfig
     );
 }
@@ -296,7 +316,152 @@ void Renderer::createPsxResources(VkExtent2D extent) {
     m_psxExtent = extent;
 }
 
+void Renderer::loadNatureAssets() {
+    struct NatureAssetSpec {
+        const char* name;
+        float scale;
+    };
+
+    static constexpr std::array<NatureAssetSpec, 24> kNatureCatalog = {{
+        // 0..4: Evergreen / Dark Forest Trees
+        { "tree01", 0.0032f },
+        { "tree02", 0.0032f },
+        { "tree07", 0.0032f },
+        { "tree10", 0.0032f },
+        { "tree21", 0.0032f },
+        // 5..9: Lush Meadow / Broadleaf Trees
+        { "tree04", 0.0030f },
+        { "tree15", 0.0030f },
+        { "tree16", 0.0030f },
+        { "tree19", 0.0030f },
+        { "tree25", 0.0030f },
+        // 10..15: Autumn Gold / Orange / Crimson Trees
+        { "tree28", 0.0030f },
+        { "tree29", 0.0030f },
+        { "tree30", 0.0030f },
+        { "tree31", 0.0030f },
+        { "tree32", 0.0030f },
+        { "tree34", 0.0030f },
+        // 16..19: Green Shoreline & Woodland Bushes
+        { "bush02", 0.0018f },
+        { "bush04", 0.0018f },
+        { "bush06", 0.0018f },
+        { "bush08", 0.0018f },
+        // 20..23: Autumn Gold / Russet Bushes
+        { "bush01", 0.0018f },
+        { "bush03", 0.0018f },
+        { "bush05", 0.0018f },
+        { "bush07", 0.0018f }
+    }};
+
+    auto resolveTexturePath = [](const std::string& relPath) -> std::filesystem::path {
+        const std::filesystem::path requested(relPath);
+        const std::array<std::filesystem::path, 4> candidates = {
+            requested,
+            std::filesystem::path("..") / requested,
+            std::filesystem::path("..") / ".." / requested,
+            std::filesystem::path("..") / ".." / ".." / requested
+        };
+        std::error_code ec;
+        for (const auto& candidate : candidates) {
+            if (!candidate.empty() && std::filesystem::exists(candidate, ec) && !ec) {
+                return candidate;
+            }
+            ec.clear();
+        }
+        return {};
+    };
+
+    constexpr uint32_t texDim = 128u;
+    constexpr size_t layerBytes = static_cast<size_t>(texDim) * static_cast<size_t>(texDim) * 4u;
+    std::vector<stbi_uc> allPixels(kNatureCatalog.size() * layerBytes, 0u);
+
+    m_natureMeshes.clear();
+    m_natureMeshes.reserve(kNatureCatalog.size());
+
+    for (size_t i = 0; i < kNatureCatalog.size(); ++i) {
+        const auto& spec = kNatureCatalog[i];
+        const std::string fbxPath = std::string("assets/nature/tree_models/") + spec.name + ".fbx";
+        const std::string pngRelPath = std::string("assets/nature/tree_textures/") + spec.name + ".png";
+
+        m_natureMeshes.push_back(Mesh::loadFromFbx(m_context, fbxPath, spec.scale, { 1.0f, 1.0f, 1.0f }));
+
+        stbi_uc* dstLayer = allPixels.data() + i * layerBytes;
+        const std::filesystem::path resolvedPng = resolveTexturePath(pngRelPath);
+        bool loadedOk = false;
+
+        if (!resolvedPng.empty()) {
+            int w = 0;
+            int h = 0;
+            int channels = 0;
+            stbi_uc* decoded = stbi_load(resolvedPng.string().c_str(), &w, &h, &channels, STBI_rgb_alpha);
+            if (decoded != nullptr) {
+                if (w == static_cast<int>(texDim) && h == static_cast<int>(texDim)) {
+                    std::memcpy(dstLayer, decoded, layerBytes);
+                    loadedOk = true;
+                } else {
+                    std::cerr << "[WARN] Texture '" << resolvedPng.string() << "' has unexpected size "
+                              << w << "x" << h << " (expected 128x128); using fallback layer." << std::endl;
+                }
+                stbi_image_free(decoded);
+            }
+        } else {
+            std::cerr << "[WARN] Texture not found ('" << pngRelPath << "'); using fallback layer." << std::endl;
+        }
+
+        if (!loadedOk) {
+            for (size_t px = 0; px < static_cast<size_t>(texDim) * static_cast<size_t>(texDim); ++px) {
+                dstLayer[px * 4u + 0u] = 48u;
+                dstLayer[px * 4u + 1u] = 128u;
+                dstLayer[px * 4u + 2u] = 48u;
+                dstLayer[px * 4u + 3u] = 255u;
+            }
+        }
+    }
+
+    m_foliageTextureArray = Image::createTexture2DArray(
+        m_context,
+        { texDim, texDim },
+        static_cast<uint32_t>(kNatureCatalog.size()),
+        VK_FORMAT_R8G8B8A8_SRGB,
+        allPixels.data(),
+        static_cast<VkDeviceSize>(allPixels.size()),
+        "PSX Nature Foliage Texture Array"
+    );
+
+    VkSamplerCreateInfo samplerInfo{};
+    samplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    samplerInfo.magFilter = VK_FILTER_NEAREST;
+    samplerInfo.minFilter = VK_FILTER_NEAREST;
+    samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerInfo.mipLodBias = 0.0f;
+    samplerInfo.anisotropyEnable = VK_FALSE;
+    samplerInfo.maxAnisotropy = 1.0f;
+    samplerInfo.compareEnable = VK_FALSE;
+    samplerInfo.compareOp = VK_COMPARE_OP_ALWAYS;
+    samplerInfo.minLod = 0.0f;
+    samplerInfo.maxLod = 0.0f;
+    samplerInfo.borderColor = VK_BORDER_COLOR_INT_OPAQUE_BLACK;
+    samplerInfo.unnormalizedCoordinates = VK_FALSE;
+
+    if (vkCreateSampler(m_context.getDevice(), &samplerInfo, nullptr, &m_foliageSampler) != VK_SUCCESS) {
+        throw std::runtime_error("Impossibile creare il Foliage Nearest Sampler!");
+    }
+
+    DebugUtils::setObjectName(
+        m_context.getDevice(),
+        VK_OBJECT_TYPE_SAMPLER,
+        m_foliageSampler,
+        "PSX Foliage Nearest Sampler"
+    );
+}
+
 void Renderer::createSceneResources() {
+    loadNatureAssets();
+
     for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
         const std::string uboName = "Frame UBO Buffer " + std::to_string(i);
         m_uboBuffers[i] = Buffer(
@@ -314,7 +479,7 @@ void Renderer::createSceneResources() {
         poolSizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         poolSizes[0].descriptorCount = MAX_FRAMES_IN_FLIGHT * 2;
         poolSizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        poolSizes[1].descriptorCount = MAX_FRAMES_IN_FLIGHT;
+        poolSizes[1].descriptorCount = MAX_FRAMES_IN_FLIGHT * 3;
 
         VkDescriptorPoolCreateInfo poolInfo{};
         poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -358,12 +523,17 @@ void Renderer::createSceneResources() {
             bufferInfo.offset = 0;
             bufferInfo.range = sizeof(FrameUBO);
 
-            VkDescriptorImageInfo imageInfo{};
-            imageInfo.sampler = m_shadowSampler;
-            imageInfo.imageView = m_shadowMapImage.getView();
-            imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            VkDescriptorImageInfo shadowImageInfo{};
+            shadowImageInfo.sampler = m_shadowSampler;
+            shadowImageInfo.imageView = m_shadowMapImage.getView();
+            shadowImageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-            std::array<VkWriteDescriptorSet, 3> writes{};
+            VkDescriptorImageInfo foliageImageInfo{};
+            foliageImageInfo.sampler = m_foliageSampler;
+            foliageImageInfo.imageView = m_foliageTextureArray.getView();
+            foliageImageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+            std::array<VkWriteDescriptorSet, 5> writes{};
             writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[0].dstSet = m_fallbackDescriptorSets[i];
             writes[0].dstBinding = 0;
@@ -376,14 +546,28 @@ void Renderer::createSceneResources() {
             writes[1].dstBinding = 1;
             writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             writes[1].descriptorCount = 1;
-            writes[1].pImageInfo = &imageInfo;
+            writes[1].pImageInfo = &shadowImageInfo;
 
             writes[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[2].dstSet = m_fallbackShadowDescriptorSets[i];
-            writes[2].dstBinding = 0;
-            writes[2].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            writes[2].dstSet = m_fallbackDescriptorSets[i];
+            writes[2].dstBinding = 2;
+            writes[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             writes[2].descriptorCount = 1;
-            writes[2].pBufferInfo = &bufferInfo;
+            writes[2].pImageInfo = &foliageImageInfo;
+
+            writes[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[3].dstSet = m_fallbackShadowDescriptorSets[i];
+            writes[3].dstBinding = 0;
+            writes[3].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            writes[3].descriptorCount = 1;
+            writes[3].pBufferInfo = &bufferInfo;
+
+            writes[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[4].dstSet = m_fallbackShadowDescriptorSets[i];
+            writes[4].dstBinding = 2;
+            writes[4].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[4].descriptorCount = 1;
+            writes[4].pImageInfo = &foliageImageInfo;
 
             vkUpdateDescriptorSets(m_context.getDevice(), static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
         }
@@ -392,28 +576,23 @@ void Renderer::createSceneResources() {
     m_skyDomeMesh = Mesh::createSkyDome(m_context, 350.0f);
     m_terrainMesh = Mesh::createTerrain(m_context, 150, 120.0f);
     m_waterMesh = Mesh::createWaterPlane(m_context, 110, 120.0f, -0.25f);
-    m_treeMesh = Mesh::loadFromObj(m_context, "assets/pine_tree.obj", { 0.14f, 0.45f, 0.20f });
     m_rockMesh = Mesh::loadFromObj(m_context, "assets/rock.obj", { 0.50f, 0.49f, 0.46f });
-    m_goldTreeMesh = Mesh::createBroadleafTree(m_context, { 0.88f, 0.62f, 0.14f }, "Golden Autumn Tree Mesh");
-    m_crimsonTreeMesh = Mesh::createBroadleafTree(m_context, { 0.78f, 0.25f, 0.16f }, "Crimson Maple Tree Mesh");
-    m_bushMesh = Mesh::createBushAndReeds(m_context);
     m_sanctuaryMesh = Mesh::createStoneRuins(m_context);
     m_pillarMesh = Mesh::createRuinedPillar(m_context);
 
     populateProps();
 }
 
-uint32_t Renderer::drawPropMesh(VkCommandBuffer cmd, PropType type) const noexcept {
-    switch (type) {
-        case PropType::GoldTree:
-            m_goldTreeMesh.bindAndDraw(cmd);
-            return m_goldTreeMesh.getTriangleCount();
-        case PropType::CrimsonTree:
-            m_crimsonTreeMesh.bindAndDraw(cmd);
-            return m_crimsonTreeMesh.getTriangleCount();
-        case PropType::ShoreBush:
-            m_bushMesh.bindAndDraw(cmd);
-            return m_bushMesh.getTriangleCount();
+uint32_t Renderer::drawPropMesh(VkCommandBuffer cmd, const PropInstance& prop) const noexcept {
+    switch (prop.type) {
+        case PropType::NatureFoliage: {
+            if (prop.assetIndex >= 0 && static_cast<size_t>(prop.assetIndex) < m_natureMeshes.size()) {
+                const Mesh& mesh = m_natureMeshes[static_cast<size_t>(prop.assetIndex)];
+                mesh.bindAndDraw(cmd);
+                return mesh.getTriangleCount();
+            }
+            return 0u;
+        }
         case PropType::Rock:
             m_rockMesh.bindAndDraw(cmd);
             return m_rockMesh.getTriangleCount();
@@ -423,10 +602,8 @@ uint32_t Renderer::drawPropMesh(VkCommandBuffer cmd, PropType type) const noexce
         case PropType::RuinedPillar:
             m_pillarMesh.bindAndDraw(cmd);
             return m_pillarMesh.getTriangleCount();
-        case PropType::PineTree:
         default:
-            m_treeMesh.bindAndDraw(cmd);
-            return m_treeMesh.getTriangleCount();
+            return 0u;
     }
 }
 
@@ -445,28 +622,32 @@ void Renderer::populateProps() {
         glm::mat4 model(1.0f);
         model = glm::translate(model, glm::vec3(islandX, islandY - 0.12f, islandZ));
         model = glm::rotate(model, glm::radians(25.0f), glm::vec3(0.0f, 1.0f, 0.0f));
-        m_propInstances.push_back({ model, PropType::StoneSanctuary });
+        m_propInstances.push_back({ model, PropType::StoneSanctuary, 0 });
 
         const float guardX = islandX - 2.3f;
         const float guardZ = islandZ + 1.6f;
         glm::mat4 treeModel(1.0f);
         treeModel = glm::translate(treeModel, glm::vec3(guardX, Mesh::sampleTerrainHeight(guardX, guardZ) - 0.12f, guardZ));
         treeModel = glm::rotate(treeModel, glm::radians(40.0f), glm::vec3(0.0f, 1.0f, 0.0f));
-        treeModel = glm::scale(treeModel, glm::vec3(0.95f));
-        m_propInstances.push_back({ treeModel, PropType::GoldTree });
+        m_propInstances.push_back({ treeModel, PropType::NatureFoliage, 12 }); // tree30 autumn guardian
 
-        const std::array<glm::vec2, 3> islandReeds = {{
-            { -0.9f, -2.8f },
-            {  4.1f, -0.4f },
-            {  2.6f,  1.4f }
+        struct IslandBushSpec {
+            float x;
+            float z;
+            int32_t assetIndex;
+        };
+        const std::array<IslandBushSpec, 3> islandBushes = {{
+            { -0.9f, -2.8f, 17 }, // bush04
+            {  4.1f, -0.4f, 19 }, // bush08
+            {  2.6f,  1.4f, 21 }  // bush03
         }};
-        for (size_t i = 0; i < islandReeds.size(); ++i) {
-            const float rx = islandReeds[i].x;
-            const float rz = islandReeds[i].y;
-            glm::mat4 reedModel(1.0f);
-            reedModel = glm::translate(reedModel, glm::vec3(rx, Mesh::sampleTerrainHeight(rx, rz) - 0.08f, rz));
-            reedModel = glm::rotate(reedModel, glm::radians(static_cast<float>(i) * 75.0f), glm::vec3(0.0f, 1.0f, 0.0f));
-            m_propInstances.push_back({ reedModel, PropType::ShoreBush });
+        for (size_t i = 0; i < islandBushes.size(); ++i) {
+            const float rx = islandBushes[i].x;
+            const float rz = islandBushes[i].z;
+            glm::mat4 bushModel(1.0f);
+            bushModel = glm::translate(bushModel, glm::vec3(rx, Mesh::sampleTerrainHeight(rx, rz) - 0.08f, rz));
+            bushModel = glm::rotate(bushModel, glm::radians(static_cast<float>(i) * 75.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+            m_propInstances.push_back({ bushModel, PropType::NatureFoliage, islandBushes[i].assetIndex });
         }
     }
 
@@ -503,7 +684,7 @@ void Renderer::populateProps() {
         model = glm::rotate(model, glm::radians(spec.pitchDeg), glm::vec3(1.0f, 0.0f, 0.0f));
         model = glm::rotate(model, glm::radians(spec.rollDeg), glm::vec3(0.0f, 0.0f, 1.0f));
         model = glm::scale(model, glm::vec3(spec.scale));
-        m_propInstances.push_back({ model, PropType::RuinedPillar });
+        m_propInstances.push_back({ model, PropType::RuinedPillar, 0 });
     }
 
     // Half-submerged mossy boulders on the shallow ruin shoal
@@ -521,7 +702,7 @@ void Renderer::populateProps() {
         model = glm::translate(model, glm::vec3(rx, ry, rz));
         model = glm::rotate(model, glm::radians(static_cast<float>(i) * 110.0f), glm::vec3(0.0f, 1.0f, 0.0f));
         model = glm::scale(model, glm::vec3(rScale, rScale * 0.85f, rScale));
-        m_propInstances.push_back({ model, PropType::Rock });
+        m_propInstances.push_back({ model, PropType::Rock, 0 });
     }
 
     // Secondary lakeside overlook sanctuary ruin
@@ -531,7 +712,7 @@ void Renderer::populateProps() {
         model = glm::translate(model, glm::vec3(overlookX, overlookY - 0.14f, overlookZ));
         model = glm::rotate(model, glm::radians(-130.0f), glm::vec3(0.0f, 1.0f, 0.0f));
         model = glm::scale(model, glm::vec3(0.78f));
-        m_propInstances.push_back({ model, PropType::StoneSanctuary });
+        m_propInstances.push_back({ model, PropType::StoneSanctuary, 0 });
     }
 
     // 3. Biome-driven scattering across Shoreline, Forest/Meadow & Alpine zones
@@ -539,11 +720,17 @@ void Renderer::populateProps() {
     std::uniform_real_distribution<float> jitterDist(-1.15f, 1.15f);
     std::uniform_real_distribution<float> yawDist(0.0f, 360.0f);
     std::uniform_real_distribution<float> tiltDist(-7.0f, 7.0f);
-    std::uniform_real_distribution<float> treeScaleDist(0.85f, 1.45f);
-    std::uniform_real_distribution<float> bushScaleDist(0.65f, 1.20f);
+    std::uniform_real_distribution<float> treeScaleDist(0.85f, 1.35f);
+    std::uniform_real_distribution<float> bushScaleDist(0.70f, 1.20f);
     std::uniform_real_distribution<float> rockScaleDist(0.65f, 1.65f);
     std::uniform_real_distribution<float> chanceDist(0.0f, 1.0f);
     std::uniform_real_distribution<float> speciesDist(0.0f, 1.0f);
+
+    std::uniform_int_distribution<int32_t> evergreenDist(0, 4);
+    std::uniform_int_distribution<int32_t> meadowTreeDist(5, 9);
+    std::uniform_int_distribution<int32_t> autumnTreeDist(10, 15);
+    std::uniform_int_distribution<int32_t> greenBushDist(16, 19);
+    std::uniform_int_distribution<int32_t> autumnBushDist(20, 23);
 
     for (float gx = -52.0f; gx <= 52.0f; gx += 3.8f) {
         for (float gz = -52.0f; gz <= 52.0f; gz += 3.8f) {
@@ -564,54 +751,49 @@ void Renderer::populateProps() {
 
             const float y = Mesh::sampleTerrainHeight(x, z);
             const float roll = chanceDist(rng);
+            const float biomeWave = std::sin(x * 0.08f) + std::cos(z * 0.08f);
 
             if (y >= -0.20f && y < 0.85f) {
                 // Shoreline & Marsh Zone
                 if (roll < 0.45f) {
                     const float scale = bushScaleDist(rng);
+                    const int32_t bushIdx = (biomeWave > 0.45f) ? autumnBushDist(rng) : greenBushDist(rng);
                     glm::mat4 model(1.0f);
                     model = glm::translate(model, glm::vec3(x, y - 0.06f, z));
                     model = glm::rotate(model, glm::radians(yawDist(rng)), glm::vec3(0.0f, 1.0f, 0.0f));
                     model = glm::scale(model, glm::vec3(scale));
-                    m_propInstances.push_back({ model, PropType::ShoreBush });
+                    m_propInstances.push_back({ model, PropType::NatureFoliage, bushIdx });
                 } else if (roll < 0.62f) {
                     const float scale = rockScaleDist(rng) * 0.72f;
                     glm::mat4 model(1.0f);
                     model = glm::translate(model, glm::vec3(x, y - 0.06f, z));
                     model = glm::rotate(model, glm::radians(yawDist(rng)), glm::vec3(0.0f, 1.0f, 0.0f));
                     model = glm::scale(model, glm::vec3(scale, scale * 0.8f, scale));
-                    m_propInstances.push_back({ model, PropType::Rock });
+                    m_propInstances.push_back({ model, PropType::Rock, 0 });
                 } else if (roll < 0.70f && y > 0.35f) {
                     const float scale = treeScaleDist(rng) * 0.85f;
                     glm::mat4 model(1.0f);
                     model = glm::translate(model, glm::vec3(x, y - 0.10f, z));
                     model = glm::rotate(model, glm::radians(yawDist(rng)), glm::vec3(0.0f, 1.0f, 0.0f));
                     model = glm::scale(model, glm::vec3(scale));
-                    m_propInstances.push_back({ model, PropType::GoldTree });
+                    m_propInstances.push_back({ model, PropType::NatureFoliage, autumnTreeDist(rng) });
                 }
             } else if (y >= 0.85f && y <= 5.8f) {
                 // Forest & Meadow Zone
-                const float biomeWave = std::sin(x * 0.08f) + std::cos(z * 0.08f);
                 if (roll < 0.48f) {
                     const float speciesRoll = speciesDist(rng);
-                    PropType treeType = PropType::PineTree;
+                    int32_t treeIdx = 0;
                     if (biomeWave > 0.45f) {
-                        if (speciesRoll < 0.55f) {
-                            treeType = PropType::GoldTree;
-                        } else if (speciesRoll < 0.85f) {
-                            treeType = PropType::CrimsonTree;
-                        } else {
-                            treeType = PropType::PineTree;
-                        }
+                        treeIdx = (speciesRoll < 0.78f) ? autumnTreeDist(rng) : meadowTreeDist(rng);
                     } else if (biomeWave < -0.35f) {
-                        treeType = (speciesRoll < 0.80f) ? PropType::PineTree : PropType::GoldTree;
+                        treeIdx = (speciesRoll < 0.75f) ? evergreenDist(rng) : meadowTreeDist(rng);
                     } else {
-                        if (speciesRoll < 0.50f) {
-                            treeType = PropType::PineTree;
-                        } else if (speciesRoll < 0.78f) {
-                            treeType = PropType::GoldTree;
+                        if (speciesRoll < 0.40f) {
+                            treeIdx = evergreenDist(rng);
+                        } else if (speciesRoll < 0.75f) {
+                            treeIdx = meadowTreeDist(rng);
                         } else {
-                            treeType = PropType::CrimsonTree;
+                            treeIdx = autumnTreeDist(rng);
                         }
                     }
 
@@ -620,21 +802,22 @@ void Renderer::populateProps() {
                     model = glm::translate(model, glm::vec3(x, y - 0.10f, z));
                     model = glm::rotate(model, glm::radians(yawDist(rng)), glm::vec3(0.0f, 1.0f, 0.0f));
                     model = glm::scale(model, glm::vec3(scale));
-                    m_propInstances.push_back({ model, treeType });
+                    m_propInstances.push_back({ model, PropType::NatureFoliage, treeIdx });
                 } else if (roll < 0.64f) {
                     const float scale = bushScaleDist(rng) * 0.90f;
+                    const int32_t bushIdx = (biomeWave > 0.35f) ? autumnBushDist(rng) : greenBushDist(rng);
                     glm::mat4 model(1.0f);
                     model = glm::translate(model, glm::vec3(x, y - 0.06f, z));
                     model = glm::rotate(model, glm::radians(yawDist(rng)), glm::vec3(0.0f, 1.0f, 0.0f));
                     model = glm::scale(model, glm::vec3(scale));
-                    m_propInstances.push_back({ model, PropType::ShoreBush });
+                    m_propInstances.push_back({ model, PropType::NatureFoliage, bushIdx });
                 } else if (roll < 0.76f) {
                     const float scale = rockScaleDist(rng);
                     glm::mat4 model(1.0f);
                     model = glm::translate(model, glm::vec3(x, y - 0.06f, z));
                     model = glm::rotate(model, glm::radians(yawDist(rng)), glm::vec3(0.0f, 1.0f, 0.0f));
                     model = glm::scale(model, glm::vec3(scale, scale * 0.8f, scale));
-                    m_propInstances.push_back({ model, PropType::Rock });
+                    m_propInstances.push_back({ model, PropType::Rock, 0 });
                 }
             } else if (y > 5.8f && y <= 9.5f) {
                 // Alpine Crags & Ridges
@@ -644,14 +827,14 @@ void Renderer::populateProps() {
                     model = glm::translate(model, glm::vec3(x, y - 0.08f, z));
                     model = glm::rotate(model, glm::radians(yawDist(rng)), glm::vec3(0.0f, 1.0f, 0.0f));
                     model = glm::scale(model, glm::vec3(scale, scale * 0.85f, scale));
-                    m_propInstances.push_back({ model, PropType::Rock });
+                    m_propInstances.push_back({ model, PropType::Rock, 0 });
                 } else if (roll < 0.46f) {
                     const float scale = treeScaleDist(rng) * 0.80f;
                     glm::mat4 model(1.0f);
                     model = glm::translate(model, glm::vec3(x, y - 0.10f, z));
                     model = glm::rotate(model, glm::radians(yawDist(rng)), glm::vec3(0.0f, 1.0f, 0.0f));
                     model = glm::scale(model, glm::vec3(scale));
-                    m_propInstances.push_back({ model, PropType::PineTree });
+                    m_propInstances.push_back({ model, PropType::NatureFoliage, evergreenDist(rng) });
                 } else if (roll < 0.50f) {
                     const float scale = 0.90f + chanceDist(rng) * 0.35f;
                     glm::mat4 model(1.0f);
@@ -659,7 +842,7 @@ void Renderer::populateProps() {
                     model = glm::rotate(model, glm::radians(yawDist(rng)), glm::vec3(0.0f, 1.0f, 0.0f));
                     model = glm::rotate(model, glm::radians(tiltDist(rng)), glm::vec3(1.0f, 0.0f, 0.0f));
                     model = glm::scale(model, glm::vec3(scale));
-                    m_propInstances.push_back({ model, PropType::RuinedPillar });
+                    m_propInstances.push_back({ model, PropType::RuinedPillar, 0 });
                 }
             }
         }
@@ -1040,22 +1223,35 @@ void Renderer::renderFrame() {
             bufferInfo.offset = 0;
             bufferInfo.range = sizeof(FrameUBO);
 
-            VkWriteDescriptorSet descriptorWrite{};
-            descriptorWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            descriptorWrite.dstSet = VK_NULL_HANDLE;
-            descriptorWrite.dstBinding = 0;
-            descriptorWrite.dstArrayElement = 0;
-            descriptorWrite.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-            descriptorWrite.descriptorCount = 1;
-            descriptorWrite.pBufferInfo = &bufferInfo;
+            VkDescriptorImageInfo foliageImageInfo{};
+            foliageImageInfo.sampler = m_foliageSampler;
+            foliageImageInfo.imageView = m_foliageTextureArray.getView();
+            foliageImageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+            std::array<VkWriteDescriptorSet, 2> descriptorWrites{};
+            descriptorWrites[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            descriptorWrites[0].dstSet = VK_NULL_HANDLE;
+            descriptorWrites[0].dstBinding = 0;
+            descriptorWrites[0].dstArrayElement = 0;
+            descriptorWrites[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            descriptorWrites[0].descriptorCount = 1;
+            descriptorWrites[0].pBufferInfo = &bufferInfo;
+
+            descriptorWrites[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            descriptorWrites[1].dstSet = VK_NULL_HANDLE;
+            descriptorWrites[1].dstBinding = 2;
+            descriptorWrites[1].dstArrayElement = 0;
+            descriptorWrites[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            descriptorWrites[1].descriptorCount = 1;
+            descriptorWrites[1].pImageInfo = &foliageImageInfo;
 
             m_context.cmdPushDescriptorSet(
                 cmd,
                 VK_PIPELINE_BIND_POINT_GRAPHICS,
                 m_shadowPipeline.getLayout(),
                 0,
-                1,
-                &descriptorWrite
+                static_cast<uint32_t>(descriptorWrites.size()),
+                descriptorWrites.data()
             );
         } else {
             vkCmdBindDescriptorSets(
@@ -1074,6 +1270,7 @@ void Renderer::renderFrame() {
         pc.model = glm::mat4(1.0f);
         pc.debugView = m_inspectorState.debugView;
         pc.materialType = 0;
+        pc.textureIndex = 0;
         vkCmdPushConstants(
             cmd,
             m_shadowPipeline.getLayout(),
@@ -1088,6 +1285,8 @@ void Renderer::renderFrame() {
 
         for (const auto& prop : m_propInstances) {
             pc.model = prop.model;
+            pc.materialType = (prop.type == PropType::NatureFoliage) ? 3 : 0;
+            pc.textureIndex = prop.assetIndex;
             vkCmdPushConstants(
                 cmd,
                 m_shadowPipeline.getLayout(),
@@ -1096,7 +1295,7 @@ void Renderer::renderFrame() {
                 sizeof(PushConstants),
                 &pc
             );
-            frameTriangles += drawPropMesh(cmd, prop.type);
+            frameTriangles += drawPropMesh(cmd, prop);
             ++frameDrawCalls;
         }
 
@@ -1215,7 +1414,12 @@ void Renderer::renderFrame() {
             imageInfo.imageView = m_shadowMapImage.getView();
             imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-            std::array<VkWriteDescriptorSet, 2> descriptorWrites{};
+            VkDescriptorImageInfo foliageImageInfo{};
+            foliageImageInfo.sampler = m_foliageSampler;
+            foliageImageInfo.imageView = m_foliageTextureArray.getView();
+            foliageImageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+            std::array<VkWriteDescriptorSet, 3> descriptorWrites{};
             descriptorWrites[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             descriptorWrites[0].dstSet = VK_NULL_HANDLE;
             descriptorWrites[0].dstBinding = 0;
@@ -1231,6 +1435,14 @@ void Renderer::renderFrame() {
             descriptorWrites[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             descriptorWrites[1].descriptorCount = 1;
             descriptorWrites[1].pImageInfo = &imageInfo;
+
+            descriptorWrites[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            descriptorWrites[2].dstSet = VK_NULL_HANDLE;
+            descriptorWrites[2].dstBinding = 2;
+            descriptorWrites[2].dstArrayElement = 0;
+            descriptorWrites[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            descriptorWrites[2].descriptorCount = 1;
+            descriptorWrites[2].pImageInfo = &foliageImageInfo;
 
             m_context.cmdPushDescriptorSet(
                 cmd,
@@ -1259,6 +1471,7 @@ void Renderer::renderFrame() {
         pc.model = glm::translate(glm::mat4(1.0f), m_camera.getPosition());
         pc.debugView = m_inspectorState.debugView;
         pc.materialType = 2;
+        pc.textureIndex = 0;
         vkCmdPushConstants(
             cmd,
             m_pipeline.getLayout(),
@@ -1276,6 +1489,7 @@ void Renderer::renderFrame() {
 
         pc.model = glm::mat4(1.0f);
         pc.materialType = 0;
+        pc.textureIndex = 0;
         vkCmdPushConstants(
             cmd,
             m_pipeline.getLayout(),
@@ -1290,7 +1504,8 @@ void Renderer::renderFrame() {
 
         for (const auto& prop : m_propInstances) {
             pc.model = prop.model;
-            pc.materialType = 0;
+            pc.materialType = (prop.type == PropType::NatureFoliage) ? 3 : 0;
+            pc.textureIndex = prop.assetIndex;
             vkCmdPushConstants(
                 cmd,
                 m_pipeline.getLayout(),
@@ -1299,12 +1514,13 @@ void Renderer::renderFrame() {
                 sizeof(PushConstants),
                 &pc
             );
-            frameTriangles += drawPropMesh(cmd, prop.type);
+            frameTriangles += drawPropMesh(cmd, prop);
             ++frameDrawCalls;
         }
 
         pc.model = glm::mat4(1.0f);
         pc.materialType = 1;
+        pc.textureIndex = 0;
         vkCmdPushConstants(
             cmd,
             m_pipeline.getLayout(),

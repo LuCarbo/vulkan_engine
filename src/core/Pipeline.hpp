@@ -29,8 +29,8 @@ struct Vertex {
 struct alignas(16) PushConstants {
     glm::mat4 model{1.0f};
     int32_t debugView{0};
-    int32_t materialType{0}; // 0 = Solid Terrain/Prop, 1 = Animated Water, 2 = Skybox Dome
-    float pad0{0.0f};
+    int32_t materialType{0}; // 0 = Solid Terrain/Prop, 1 = Animated Water, 2 = Skybox Dome, 3 = Alpha-Cutout Textured Foliage
+    int32_t textureIndex{0}; // Layer index into sampler2DArray foliageTextures
     float pad1{0.0f};
 };
 
@@ -66,6 +66,7 @@ struct PipelineConfig {
     float depthBiasConstantFactor{1.25f};
     float depthBiasSlopeFactor{1.75f};
     bool includeShadowSamplerBinding{true};
+    bool includeFoliageSamplerBinding{true};
 };
 
 /**

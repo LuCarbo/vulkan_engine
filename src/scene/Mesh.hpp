@@ -88,6 +88,15 @@ public:
         const glm::vec3& defaultColor = {0.8f, 0.8f, 0.8f});
 
     /**
+     * @brief Loads an indexed mesh from an Autodesk .fbx file via ufbx, scaling vertex positions and flipping V for Vulkan.
+     */
+    [[nodiscard]] static Mesh loadFromFbx(
+        const Context& context,
+        std::string_view fbxPath,
+        float scale = 1.0f,
+        const glm::vec3& defaultColor = {1.0f, 1.0f, 1.0f});
+
+    /**
      * @brief Generates a multi-part low-poly stone sanctuary ruin (plinth, columns, lintel archway, and rune obelisk).
      */
     [[nodiscard]] static Mesh createStoneRuins(const Context& context);

@@ -20,11 +20,14 @@ layout(set = 0, binding = 0) uniform FrameUBO {
 layout(push_constant) uniform PushConstants {
     mat4 model;
     int debugView;
-    int materialType; // 0 = Solid Terrain/Prop, 1 = Animated Water, 2 = Skybox Dome
-    float pad0;
+    int materialType; // 0 = Solid Terrain/Prop, 1 = Animated Water, 2 = Skybox Dome, 3 = Alpha-Cutout Foliage
+    int textureIndex;
     float pad1;
 } pc;
 
+layout(location = 0) out vec2 fragUV;
+
 void main() {
+    fragUV = inUV;
     gl_Position = ubo.lightSpaceMatrix * pc.model * vec4(inPos, 1.0);
 }

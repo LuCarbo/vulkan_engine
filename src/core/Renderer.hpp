@@ -24,10 +24,7 @@ class Swapchain;
  * @brief Categoria geometrica per le istanze sceniche nel mondo 3D.
  */
 enum class PropType : uint8_t {
-    PineTree = 0,
-    GoldTree,
-    CrimsonTree,
-    ShoreBush,
+    NatureFoliage = 0, // Textured FBX tree or bush indexed by assetIndex (0..23)
     Rock,
     StoneSanctuary,
     RuinedPillar
@@ -38,7 +35,8 @@ enum class PropType : uint8_t {
  */
 struct PropInstance {
     glm::mat4 model{1.0f};
-    PropType type{PropType::PineTree};
+    PropType type{PropType::NatureFoliage};
+    int32_t assetIndex{0}; // Index into m_natureMeshes and layer in m_foliageTextureArray
 };
 
 /**
@@ -102,13 +100,12 @@ private:
     Mesh m_skyDomeMesh;
     Mesh m_terrainMesh;
     Mesh m_waterMesh;
-    Mesh m_treeMesh;
     Mesh m_rockMesh;
-    Mesh m_goldTreeMesh;
-    Mesh m_crimsonTreeMesh;
-    Mesh m_bushMesh;
     Mesh m_sanctuaryMesh;
     Mesh m_pillarMesh;
+    std::vector<Mesh> m_natureMeshes;
+    Image m_foliageTextureArray;
+    VkSampler m_foliageSampler{VK_NULL_HANDLE};
     std::vector<PropInstance> m_propInstances;
 
     // Dear ImGui Telemetry & Inspector
@@ -140,9 +137,10 @@ private:
     void createShadowResources();
     void createPsxResources(VkExtent2D extent);
     [[nodiscard]] VkExtent2D resolvePsxExtent() const noexcept;
+    void loadNatureAssets();
     void createSceneResources();
     void populateProps();
-    [[nodiscard]] uint32_t drawPropMesh(VkCommandBuffer cmd, PropType type) const noexcept;
+    [[nodiscard]] uint32_t drawPropMesh(VkCommandBuffer cmd, const PropInstance& prop) const noexcept;
     void processInput();
     void readTimestampQueries(uint32_t frameIndex);
     void updateVmaStats();

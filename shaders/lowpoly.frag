@@ -21,12 +21,13 @@ layout(set = 0, binding = 0) uniform FrameUBO {
 } ubo;
 
 layout(set = 0, binding = 1) uniform sampler2DShadow shadowMap;
+layout(set = 0, binding = 2) uniform sampler2DArray foliageTextures;
 
 layout(push_constant) uniform PushConstants {
     mat4 model;
     int debugView;
-    int materialType; // 0 = Solid Terrain/Prop, 1 = Animated Water, 2 = Skybox Dome
-    float pad0;
+    int materialType; // 0 = Solid Terrain/Prop, 1 = Animated Water, 2 = Skybox Dome, 3 = Alpha-Cutout Foliage
+    int textureIndex;
     float pad1;
 } pc;
 
@@ -154,30 +155,44 @@ void main() {
         return;
     }
 
-    // Terrain / Props (0) and Water (1)
+    // Terrain / Props (0), Water (1), and Alpha-Cutout Textured Foliage (3)
+    vec3 baseColor = (psxActive && affineActive) ? fragColorAffine : fragColor;
+    vec2 activeUV = (psxActive && affineActive) ? fragUVAffine : fragUV;
+    if (pc.materialType == 3) {
+        vec4 texSample = texture(foliageTextures, vec3(activeUV, float(pc.textureIndex)));
+        if (texSample.a < 0.45) {
+            discard;
+        }
+        baseColor *= texSample.rgb;
+    } else if (psxActive && affineActive) {
+        baseColor *= samplePsxTexelPattern(activeUV, pc.materialType);
+    }
+
     vec3 L = sunDir;
-    float NdotL = max(dot(flatNormal, L), 0.0);
+    vec3 shadingNormal = (pc.materialType == 3)
+        ? safeNormalize(mix(flatNormal, vec3(0.0, 1.0, 0.0), 0.55), vec3(0.0, 1.0, 0.0))
+        : flatNormal;
+    float NdotL = (pc.materialType == 3)
+        ? max(dot(shadingNormal, L) * 0.65 + 0.35, 0.0)
+        : max(dot(flatNormal, L), 0.0);
     float effectiveNdotL = psxActive ? (floor(NdotL * 6.0 + 0.5) / 6.0) : NdotL;
 
     vec3 skyAmbient = vec3(0.42, 0.56, 0.78);
     vec3 groundAmbient = vec3(0.22, 0.20, 0.16);
-    vec3 ambient = mix(groundAmbient, skyAmbient, flatNormal.y * 0.5 + 0.5) * ubo.sunColorAmbient.a;
+    vec3 ambient = mix(groundAmbient, skyAmbient, shadingNormal.y * 0.5 + 0.5) * ubo.sunColorAmbient.a;
 
-    vec3 H = safeNormalize(L + viewDir, flatNormal);
-    float shininess = (pc.materialType == 1) ? 48.0 : 16.0;
-    float specStrength = (pc.materialType == 1) ? 0.65 : 0.08;
-    float NdotH = max(dot(flatNormal, H), 0.0);
-    float specBase = (NdotH > 0.0) ? pow(NdotH, shininess) : 0.0;
-    float spec = specBase * specStrength * step(0.01, NdotL);
+    float spec = 0.0;
+    if (pc.materialType != 3) {
+        vec3 H = safeNormalize(L + viewDir, flatNormal);
+        float shininess = (pc.materialType == 1) ? 48.0 : 16.0;
+        float specStrength = (pc.materialType == 1) ? 0.65 : 0.08;
+        float NdotH = max(dot(flatNormal, H), 0.0);
+        float specBase = (NdotH > 0.0) ? pow(NdotH, shininess) : 0.0;
+        spec = specBase * specStrength * step(0.01, NdotL);
+    }
     float effectiveSpec = psxActive ? (floor(spec * 4.0 + 0.5) / 4.0) * 0.5 : spec;
 
     float shadowFactor = computeShadowPCF(fragLightSpacePos, NdotL);
-
-    vec3 baseColor = (psxActive && affineActive) ? fragColorAffine : fragColor;
-    vec2 activeUV = (psxActive && affineActive) ? fragUVAffine : fragUV;
-    if (psxActive && affineActive) {
-        baseColor *= samplePsxTexelPattern(activeUV, pc.materialType);
-    }
 
     switch (pc.debugView) {
         case 1: {

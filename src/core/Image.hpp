@@ -44,7 +44,19 @@ public:
     void cleanup() noexcept;
 
     /**
-     * @brief Records a Synchronization2 image memory barrier for a single mip/layer layout transition.
+     * @brief Allocates a device-local 2D Vulkan image array and uploads all layers via a staging buffer.
+     */
+    [[nodiscard]] static Image createTexture2DArray(
+        const Context& context,
+        VkExtent2D extent,
+        uint32_t layerCount,
+        VkFormat format,
+        const void* pixelData,
+        VkDeviceSize totalSizeBytes,
+        const char* debugName = nullptr);
+
+    /**
+     * @brief Records a Synchronization2 image memory barrier for a single mip layout transition.
      */
     static void transitionLayout(
         VkCommandBuffer cmd,
@@ -55,7 +67,8 @@ public:
         VkAccessFlags2 srcAccessMask,
         VkPipelineStageFlags2 dstStageMask,
         VkAccessFlags2 dstAccessMask,
-        VkImageAspectFlags aspectMask = VK_IMAGE_ASPECT_COLOR_BIT) noexcept;
+        VkImageAspectFlags aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+        uint32_t layerCount = 1) noexcept;
 
     [[nodiscard]] VkImage getHandle() const noexcept { return m_image; }
     [[nodiscard]] VkImageView getView() const noexcept { return m_imageView; }

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(VulkanRenderer LANGUAGES CXX)
+project(VulkanRenderer LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -57,6 +57,34 @@ set(TINYOBJLOADER_BUILD_TEST_APP OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(tinyobjloader)
 
 # -------------------------------------------------------------
+# ufbx per il caricamento di asset 3D (.fbx)
+# -------------------------------------------------------------
+FetchContent_Declare(
+    ufbx
+    GIT_REPOSITORY https://github.com/ufbx/ufbx.git
+    GIT_TAG v0.23.0
+    GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(ufbx)
+
+add_library(ufbx STATIC ${ufbx_SOURCE_DIR}/ufbx.c)
+target_include_directories(ufbx SYSTEM PUBLIC ${ufbx_SOURCE_DIR})
+if(MSVC)
+    target_compile_options(ufbx PRIVATE /W0)
+endif()
+
+# -------------------------------------------------------------
+# stb (stb_image.h) per il caricamento delle texture PNG
+# -------------------------------------------------------------
+FetchContent_Declare(
+    stb
+    GIT_REPOSITORY https://github.com/nothings/stb.git
+    GIT_TAG master
+    GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(stb)
+
+# -------------------------------------------------------------
 # Dear ImGui per telemetria backend e controlli live
 # -------------------------------------------------------------
 FetchContent_Declare(
@@ -100,6 +128,7 @@ if(GLSLC_EXECUTABLE)
         shaders/lowpoly.vert
         shaders/lowpoly.frag
         shaders/shadow.vert
+        shaders/shadow.frag
     )
 
     file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/shaders)
@@ -173,6 +202,10 @@ if(DEFINED tinyobjloader_SOURCE_DIR)
     target_include_directories(VulkanRenderer PRIVATE ${tinyobjloader_SOURCE_DIR})
 endif()
 
+if(DEFINED stb_SOURCE_DIR)
+    target_include_directories(VulkanRenderer SYSTEM PRIVATE ${stb_SOURCE_DIR})
+endif()
+
 # Definizioni globali per GLM e Windows
 target_compile_definitions(VulkanRenderer PRIVATE
     GLM_FORCE_RADIANS
@@ -189,6 +222,10 @@ target_link_libraries(VulkanRenderer PRIVATE
 
 if(TARGET tinyobjloader)
     target_link_libraries(VulkanRenderer PRIVATE tinyobjloader)
+endif()
+
+if(TARGET ufbx)
+    target_link_libraries(VulkanRenderer PRIVATE ufbx)
 endif()
 
 if(TARGET glm::glm)
