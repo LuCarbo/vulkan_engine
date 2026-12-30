@@ -29,13 +29,15 @@ struct Vertex {
 struct alignas(16) PushConstants {
     glm::mat4 model{1.0f};
     int32_t debugView{0};
-    int32_t materialType{0}; // 0 = Solid Terrain/Prop, 1 = Animated Water, 2 = Skybox Dome, 3 = Alpha-Cutout Textured Foliage
-    int32_t textureIndex{0}; // Layer index into sampler2DArray foliageTextures
+    int32_t materialType{0}; // 0=Solid, 1=Water, 2=Skybox, 3=FoliageCutout, 4=TexturedOpaque, 5=TexturedCutout, 6=EmissiveFlame
+    int32_t textureIndex{0}; // Layer index into active sampler2DArray
     float pad1{0.0f};
 };
 
+static constexpr uint32_t MAX_POINT_LIGHTS = 8;
+
 /**
- * @brief Uniform Buffer globale per frame (camere, luci, parametri acqua).
+ * @brief Uniform Buffer globale per frame (camere, luci direzionali/puntiformi, acqua, PSX).
  */
 struct alignas(16) FrameUBO {
     glm::mat4 view{1.0f};
@@ -47,7 +49,10 @@ struct alignas(16) FrameUBO {
     glm::vec4 cameraPosTime{0.0f, 0.0f, 0.0f, 0.0f};
     glm::vec4 waterParams{1.6f, 0.14f, -0.25f, 0.0f};
     glm::vec4 psxParams{1.0f, 320.0f, 240.0f, 1.0f}; // x = enabled, y = internalWidth, z = internalHeight, w = ditherStrength
-    glm::vec4 psxConfig{1.0f, 1.0f, 1.0f, 125.0f};   // x = vertexSnapStrength, y = affineWarping, z = color15Bit, w = fogFar
+    glm::vec4 psxConfig{1.0f, 0.0f, 1.0f, 125.0f};   // x = vertexSnapStrength, y = reserved, z = color15Bit, w = fogFar
+    glm::vec4 fogColorIndoor{0.72f, 0.85f, 0.98f, 0.0f}; // rgb = fog/horizon color, w = indoorMode (0=outdoor, 1=dungeon)
+    std::array<glm::vec4, MAX_POINT_LIGHTS> pointLightPosRadius{};      // xyz = world pos, w = radius (<=0 disabled)
+    std::array<glm::vec4, MAX_POINT_LIGHTS> pointLightColorIntensity{}; // rgb = color, w = intensity
 };
 
 /**

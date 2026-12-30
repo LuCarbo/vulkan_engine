@@ -925,6 +925,231 @@ Mesh Mesh::loadFromFbx(
     return Mesh(context, vertices, indices, debugName.c_str());
 }
 
+FbxModel Mesh::loadFbxModelCentered(
+    const Context& context,
+    std::string_view fbxPath,
+    float scale,
+    const glm::vec3& defaultColor) {
+    FbxModel result{};
+
+    const std::filesystem::path resolvedPath = resolveAssetPath(fbxPath);
+    if (resolvedPath.empty()) {
+        std::cerr << "[WARN] FBX file not found ('" << fbxPath
+                  << "'); generating fallback low-poly crystal model." << std::endl;
+        result.parts.push_back({ createFallbackCrystal(context, defaultColor), "N64" });
+        result.size = glm::vec3(1.0f);
+        return result;
+    }
+
+    ufbx_load_opts opts{};
+    opts.target_axes = ufbx_axes_right_handed_y_up;
+
+    ufbx_error error{};
+    ufbx_scene* scene = ufbx_load_file(resolvedPath.string().c_str(), &opts, &error);
+    if (scene == nullptr) {
+        std::cerr << "[WARN] Failed to parse FBX '" << resolvedPath.string() << "': "
+                  << (error.description.length > 0 ? error.description.data : "unknown error")
+                  << std::endl;
+        result.parts.push_back({ createFallbackCrystal(context, defaultColor), "N64" });
+        result.size = glm::vec3(1.0f);
+        return result;
+    }
+
+    // Pass 1: Compute combined world-space AABB across all mesh nodes so baked authoring offsets are removed.
+    double minX = (std::numeric_limits<double>::max)();
+    double maxX = std::numeric_limits<double>::lowest();
+    double minY = (std::numeric_limits<double>::max)();
+    double maxY = std::numeric_limits<double>::lowest();
+    double minZ = (std::numeric_limits<double>::max)();
+    double maxZ = std::numeric_limits<double>::lowest();
+    bool hasAnyVertex = false;
+
+    for (size_t nodeIdx = 0; nodeIdx < scene->nodes.count; ++nodeIdx) {
+        const ufbx_node* node = scene->nodes.data[nodeIdx];
+        if (node == nullptr || node->mesh == nullptr) {
+            continue;
+        }
+        const ufbx_mesh* mesh = node->mesh;
+        for (size_t vIdx = 0; vIdx < mesh->vertices.count; ++vIdx) {
+            const ufbx_vec3 wp = ufbx_transform_position(&node->geometry_to_world, mesh->vertices.data[vIdx]);
+            minX = (std::min)(minX, static_cast<double>(wp.x));
+            maxX = (std::max)(maxX, static_cast<double>(wp.x));
+            minY = (std::min)(minY, static_cast<double>(wp.y));
+            maxY = (std::max)(maxY, static_cast<double>(wp.y));
+            minZ = (std::min)(minZ, static_cast<double>(wp.z));
+            maxZ = (std::max)(maxZ, static_cast<double>(wp.z));
+            hasAnyVertex = true;
+        }
+    }
+
+    if (!hasAnyVertex) {
+        ufbx_free_scene(scene);
+        std::cerr << "[WARN] FBX '" << resolvedPath.string()
+                  << "' contained no vertices; generating fallback crystal model." << std::endl;
+        result.parts.push_back({ createFallbackCrystal(context, defaultColor), "N64" });
+        result.size = glm::vec3(1.0f);
+        return result;
+    }
+
+    const double pivotX = (minX + maxX) * 0.5;
+    const double pivotY = minY;
+    const double pivotZ = (minZ + maxZ) * 0.5;
+    result.size = {
+        static_cast<float>(maxX - minX) * scale,
+        static_cast<float>(maxY - minY) * scale,
+        static_cast<float>(maxZ - minZ) * scale
+    };
+
+    struct MaterialBucket {
+        std::string materialName;
+        std::vector<Vertex> vertices;
+        std::vector<uint32_t> indices;
+    };
+
+    std::vector<MaterialBucket> buckets;
+    std::unordered_map<std::string, size_t> bucketIndexByMat;
+    std::vector<uint32_t> triIndices;
+
+    auto getOrCreateBucket = [&](const std::string& matName) -> MaterialBucket& {
+        auto it = bucketIndexByMat.find(matName);
+        if (it == bucketIndexByMat.end()) {
+            const size_t idx = buckets.size();
+            bucketIndexByMat.emplace(matName, idx);
+            buckets.push_back({ matName, {}, {} });
+            return buckets.back();
+        }
+        return buckets[it->second];
+    };
+
+    // Pass 2: Extract centered & scaled geometry grouped by material name.
+    for (size_t nodeIdx = 0; nodeIdx < scene->nodes.count; ++nodeIdx) {
+        const ufbx_node* node = scene->nodes.data[nodeIdx];
+        if (node == nullptr || node->mesh == nullptr) {
+            continue;
+        }
+        const ufbx_mesh* mesh = node->mesh;
+        if (mesh->faces.count == 0 || mesh->max_face_triangles == 0) {
+            continue;
+        }
+
+        triIndices.resize(static_cast<size_t>(mesh->max_face_triangles) * 3u);
+
+        auto appendFace = [&](uint32_t faceIdx, MaterialBucket& bucket) {
+            const ufbx_face face = mesh->faces.data[faceIdx];
+            const uint32_t numTris = ufbx_triangulate_face(triIndices.data(), triIndices.size(), mesh, face);
+            for (uint32_t corner = 0; corner < numTris * 3u; ++corner) {
+                const uint32_t idx = triIndices[corner];
+                const ufbx_vec3 localPos = ufbx_get_vertex_vec3(&mesh->vertex_position, idx);
+                const ufbx_vec3 worldPos = ufbx_transform_position(&node->geometry_to_world, localPos);
+
+                Vertex vertex{};
+                vertex.pos = {
+                    static_cast<float>(static_cast<double>(worldPos.x) - pivotX) * scale,
+                    static_cast<float>(static_cast<double>(worldPos.y) - pivotY) * scale,
+                    static_cast<float>(static_cast<double>(worldPos.z) - pivotZ) * scale
+                };
+                vertex.color = defaultColor;
+
+                if (mesh->vertex_uv.exists) {
+                    const ufbx_vec2 uv = ufbx_get_vertex_vec2(&mesh->vertex_uv, idx);
+                    vertex.uv = {
+                        static_cast<float>(uv.x),
+                        1.0f - static_cast<float>(uv.y)
+                    };
+                }
+
+                bucket.indices.push_back(static_cast<uint32_t>(bucket.vertices.size()));
+                bucket.vertices.push_back(vertex);
+            }
+        };
+
+        if (mesh->material_parts.count > 0) {
+            for (size_t partIdx = 0; partIdx < mesh->material_parts.count; ++partIdx) {
+                const ufbx_mesh_part& part = mesh->material_parts.data[partIdx];
+                if (part.face_indices.count == 0) {
+                    continue;
+                }
+                std::string matName = "N64";
+                if (partIdx < mesh->materials.count &&
+                    mesh->materials.data[partIdx] != nullptr &&
+                    mesh->materials.data[partIdx]->name.length > 0) {
+                    matName.assign(
+                        mesh->materials.data[partIdx]->name.data,
+                        mesh->materials.data[partIdx]->name.length
+                    );
+                }
+                MaterialBucket& bucket = getOrCreateBucket(matName);
+                for (size_t i = 0; i < part.face_indices.count; ++i) {
+                    appendFace(part.face_indices.data[i], bucket);
+                }
+            }
+        } else {
+            MaterialBucket& bucket = getOrCreateBucket("N64");
+            for (uint32_t faceIdx = 0; faceIdx < static_cast<uint32_t>(mesh->faces.count); ++faceIdx) {
+                appendFace(faceIdx, bucket);
+            }
+        }
+    }
+
+    ufbx_free_scene(scene);
+
+    const std::string fileStem = resolvedPath.filename().string();
+    for (auto& bucket : buckets) {
+        if (bucket.vertices.empty() || bucket.indices.empty()) {
+            continue;
+        }
+        const std::string debugName = "FBX Model (" + fileStem + " [" + bucket.materialName + "])";
+        result.parts.push_back({
+            Mesh(context, bucket.vertices, bucket.indices, debugName.c_str()),
+            bucket.materialName
+        });
+    }
+
+    if (result.parts.empty()) {
+        std::cerr << "[WARN] FBX '" << resolvedPath.string()
+                  << "' produced no valid submeshes; generating fallback crystal model." << std::endl;
+        result.parts.push_back({ createFallbackCrystal(context, defaultColor), "N64" });
+        result.size = glm::vec3(1.0f);
+    }
+
+    return result;
+}
+
+Mesh Mesh::createCandleFlame(const Context& context) {
+    const glm::vec3 baseCol(1.00f, 0.56f, 0.14f);
+    const glm::vec3 midCol(1.00f, 0.80f, 0.26f);
+    const glm::vec3 tipCol(1.00f, 0.98f, 0.78f);
+
+    const float r = 0.035f;
+    const float midY = 0.040f;
+    const float topY = 0.135f;
+
+    const std::array<Vertex, 6> vertices = {{
+        { {  0.0f, 0.0f,  0.0f }, baseCol, { 0.5f, 0.0f } }, // 0: bottom
+        { {  0.0f, midY,  r    }, midCol,  { 0.5f, 0.5f } }, // 1: +Z
+        { {  r,    midY,  0.0f }, midCol,  { 1.0f, 0.5f } }, // 2: +X
+        { {  0.0f, midY, -r    }, midCol,  { 0.5f, 0.5f } }, // 3: -Z
+        { { -r,    midY,  0.0f }, midCol,  { 0.0f, 0.5f } }, // 4: -X
+        { {  0.0f, topY,  0.0f }, tipCol,  { 0.5f, 1.0f } }  // 5: top tip
+    }};
+
+    // Outward counter-clockwise faces
+    const std::array<uint32_t, 24> indices = {
+        // Upper pyramid
+        1, 2, 5,
+        2, 3, 5,
+        3, 4, 5,
+        4, 1, 5,
+        // Lower pyramid
+        2, 1, 0,
+        3, 2, 0,
+        4, 3, 0,
+        1, 4, 0
+    };
+
+    return Mesh(context, vertices, indices, "Candle Flame Mesh");
+}
+
 Mesh Mesh::createStoneRuins(const Context& context) {
     std::vector<Vertex> vertices;
     std::vector<uint32_t> indices;

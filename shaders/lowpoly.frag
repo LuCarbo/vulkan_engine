@@ -4,8 +4,6 @@ layout(location = 0) in vec3 fragWorldPos;
 layout(location = 1) in vec3 fragColor;
 layout(location = 2) in vec2 fragUV;
 layout(location = 3) in vec4 fragLightSpacePos;
-noperspective layout(location = 4) in vec3 fragColorAffine;
-noperspective layout(location = 5) in vec2 fragUVAffine;
 
 layout(set = 0, binding = 0) uniform FrameUBO {
     mat4 view;
@@ -17,7 +15,10 @@ layout(set = 0, binding = 0) uniform FrameUBO {
     vec4 cameraPosTime;         // xyz = camera world pos, w = elapsed time (s)
     vec4 waterParams;           // x = waveSpeed, y = waveHeight, z = waterLevel, w = reserved
     vec4 psxParams;             // x = enabled, y = internalWidth, z = internalHeight, w = ditherStrength
-    vec4 psxConfig;             // x = vertexSnapStrength, y = affineWarping, z = color15Bit, w = fogFar
+    vec4 psxConfig;             // x = vertexSnapStrength, y = reserved, z = color15Bit, w = fogFar
+    vec4 fogColorIndoor;        // rgb = fog/horizon color, w = indoorMode (0=outdoor, 1=dungeon)
+    vec4 pointLightPosRadius[8];
+    vec4 pointLightColorIntensity[8];
 } ubo;
 
 layout(set = 0, binding = 1) uniform sampler2DShadow shadowMap;
@@ -26,7 +27,7 @@ layout(set = 0, binding = 2) uniform sampler2DArray foliageTextures;
 layout(push_constant) uniform PushConstants {
     mat4 model;
     int debugView;
-    int materialType; // 0 = Solid Terrain/Prop, 1 = Animated Water, 2 = Skybox Dome, 3 = Alpha-Cutout Foliage
+    int materialType; // 0=Solid, 1=Water, 2=Skybox, 3=FoliageCutout, 4=TexturedOpaque, 5=TexturedCutout, 6=EmissiveFlame
     int textureIndex;
     float pad1;
 } pc;
@@ -68,14 +69,6 @@ vec3 applyPsxDitherAndQuantize(vec3 color, vec2 fragCoord, float ditherStrength,
     return c;
 }
 
-float samplePsxTexelPattern(vec2 uv, int materialType) {
-    float scale = (materialType == 0) ? 64.0 : 48.0;
-    ivec2 texel = ivec2(floor(uv * scale));
-    int checker = (texel.x ^ texel.y) & 1;
-    int subGrid = ((texel.x & 3) == 0 || (texel.y & 3) == 0) ? 1 : 0;
-    return 1.0 - float(checker) * 0.08 - float(subGrid) * 0.05;
-}
-
 float computeShadowPCF(vec4 lightSpacePos, float NdotL) {
     vec3 projCoords = lightSpacePos.xyz / lightSpacePos.w;
     vec2 uv = projCoords.xy * 0.5 + 0.5;
@@ -104,8 +97,8 @@ float computeShadowPCF(vec4 lightSpacePos, float NdotL) {
 
 void main() {
     bool psxActive = (ubo.psxParams.x > 0.5);
-    bool affineActive = (ubo.psxConfig.y > 0.5);
     bool quantize15Bit = (ubo.psxConfig.z > 0.5);
+    bool indoorMode = (ubo.fogColorIndoor.w > 0.5);
 
     // Crisp flat-shaded normal via screen-space derivatives with Vulkan Y-down orientation guard
     vec3 rawNormal = cross(dFdx(fragWorldPos), dFdy(fragWorldPos));
@@ -115,8 +108,27 @@ void main() {
         flatNormal = -flatNormal;
     }
 
-    vec3 horizonColor = vec3(0.72, 0.85, 0.98);
+    vec3 horizonColor = ubo.fogColorIndoor.rgb;
     vec3 sunDir = safeNormalize(ubo.sunDirectionIntensity.xyz, vec3(0.0, 1.0, 0.0));
+
+    // Emissive Candle Flame
+    if (pc.materialType == 6) {
+        if (pc.debugView == 0) {
+            vec3 flameColor = clamp(fragColor * 1.35, 0.0, 1.0);
+            if (psxActive) {
+                flameColor = applyPsxDitherAndQuantize(flameColor, gl_FragCoord.xy, ubo.psxParams.w * 0.5, quantize15Bit);
+            }
+            outColor = vec4(flameColor, 1.0);
+        } else if (pc.debugView == 1) {
+            outColor = vec4(flatNormal * 0.5 + 0.5, 1.0);
+        } else if (pc.debugView == 2) {
+            outColor = vec4(1.0, 0.95, 0.75, 1.0);
+        } else {
+            float elev = clamp(fragWorldPos.y / 6.5, 0.0, 1.0);
+            outColor = vec4(elevationRamp(elev), 1.0);
+        }
+        return;
+    }
 
     // Skybox Dome
     if (pc.materialType == 2) {
@@ -155,17 +167,17 @@ void main() {
         return;
     }
 
-    // Terrain / Props (0), Water (1), and Alpha-Cutout Textured Foliage (3)
-    vec3 baseColor = (psxActive && affineActive) ? fragColorAffine : fragColor;
-    vec2 activeUV = (psxActive && affineActive) ? fragUVAffine : fragUV;
-    if (pc.materialType == 3) {
-        vec4 texSample = texture(foliageTextures, vec3(activeUV, float(pc.textureIndex)));
+    // Terrain / Props (0), Water (1), Foliage Cutout (3), Textured Opaque (4), Textured Cutout (5)
+    vec3 baseColor = fragColor;
+    if (pc.materialType == 3 || pc.materialType == 5) {
+        vec4 texSample = texture(foliageTextures, vec3(fragUV, float(pc.textureIndex)));
         if (texSample.a < 0.45) {
             discard;
         }
         baseColor *= texSample.rgb;
-    } else if (psxActive && affineActive) {
-        baseColor *= samplePsxTexelPattern(activeUV, pc.materialType);
+    } else if (pc.materialType == 4) {
+        vec4 texSample = texture(foliageTextures, vec3(fragUV, float(pc.textureIndex)));
+        baseColor *= texSample.rgb;
     }
 
     vec3 L = sunDir;
@@ -177,8 +189,8 @@ void main() {
         : max(dot(flatNormal, L), 0.0);
     float effectiveNdotL = psxActive ? (floor(NdotL * 6.0 + 0.5) / 6.0) : NdotL;
 
-    vec3 skyAmbient = vec3(0.42, 0.56, 0.78);
-    vec3 groundAmbient = vec3(0.22, 0.20, 0.16);
+    vec3 skyAmbient = indoorMode ? vec3(0.24, 0.27, 0.38) : vec3(0.42, 0.56, 0.78);
+    vec3 groundAmbient = indoorMode ? vec3(0.15, 0.12, 0.10) : vec3(0.22, 0.20, 0.16);
     vec3 ambient = mix(groundAmbient, skyAmbient, shadingNormal.y * 0.5 + 0.5) * ubo.sunColorAmbient.a;
 
     float spec = 0.0;
@@ -194,6 +206,36 @@ void main() {
 
     float shadowFactor = computeShadowPCF(fragLightSpacePos, NdotL);
 
+    vec3 pointDiffuse = vec3(0.0);
+    vec3 pointSpec = vec3(0.0);
+    for (int i = 0; i < 8; ++i) {
+        float radius = ubo.pointLightPosRadius[i].w;
+        if (radius <= 0.001) {
+            continue;
+        }
+        vec3 toLight = ubo.pointLightPosRadius[i].xyz - fragWorldPos;
+        float dist = length(toLight);
+        if (dist >= radius) {
+            continue;
+        }
+        vec3 plDir = toLight / max(dist, 0.0001);
+        float normDist = clamp(dist / radius, 0.0, 1.0);
+        // Soft inverse-square falloff with smooth windowing so light pools never read as hard floating spheres
+        float window = 1.0 - normDist * normDist;
+        float atten = (window * window) / (1.0 + 0.16 * dist * dist);
+
+        // Slight half-Lambert wrap softens grazing angles around low-poly pillars and stone edges
+        float plDiff = max(dot(flatNormal, plDir) * 0.8 + 0.2, 0.0);
+
+        vec3 plH = safeNormalize(plDir + viewDir, flatNormal);
+        float plNdotH = max(dot(flatNormal, plH), 0.0);
+        float plSpec = (plNdotH > 0.0) ? pow(plNdotH, 24.0) * 0.09 * max(dot(flatNormal, plDir), 0.0) : 0.0;
+
+        vec3 plEnergy = ubo.pointLightColorIntensity[i].rgb * ubo.pointLightColorIntensity[i].w * atten;
+        pointDiffuse += plEnergy * plDiff;
+        pointSpec += plEnergy * plSpec;
+    }
+
     switch (pc.debugView) {
         case 1: {
             outColor = vec4(flatNormal * 0.5 + 0.5, 1.0);
@@ -204,7 +246,9 @@ void main() {
             break;
         }
         case 3: {
-            float elev = clamp((fragWorldPos.y + 4.0) / 22.0, 0.0, 1.0);
+            float elev = indoorMode
+                ? clamp(fragWorldPos.y / 6.5, 0.0, 1.0)
+                : clamp((fragWorldPos.y + 4.0) / 22.0, 0.0, 1.0);
             vec3 elevColor = elevationRamp(elev);
             outColor = vec4(mix(elevColor, vec3(gl_FragCoord.z), 0.20), 1.0);
             break;
@@ -212,14 +256,21 @@ void main() {
         case 0:
         default: {
             vec3 directSun = ubo.sunColorAmbient.rgb * ubo.sunDirectionIntensity.w * effectiveNdotL * shadowFactor;
-            vec3 lit = baseColor * (ambient + directSun) + (effectiveSpec * shadowFactor) * ubo.sunColorAmbient.rgb;
+            vec3 lit = baseColor * (ambient + directSun + pointDiffuse)
+                     + (effectiveSpec * shadowFactor) * ubo.sunColorAmbient.rgb
+                     + pointSpec;
             float dist = length(ubo.cameraPosTime.xyz - fragWorldPos);
-            float fogFar = max(ubo.psxConfig.w, 25.0);
-            float fogNear = fogFar * 0.30;
+            float fogFar = indoorMode ? max(ubo.psxConfig.w, 12.0) : max(ubo.psxConfig.w, 25.0);
+            float fogNear = indoorMode ? (fogFar * 0.22) : (fogFar * 0.30);
             float rawFog = smoothstep(fogNear, fogFar, dist);
-            float fogFactor = psxActive
-                ? (floor(rawFog * 8.0 + 0.5) / 8.0) * 0.88
-                : smoothstep(75.0, 260.0, dist) * 0.55;
+            float fogFactor;
+            if (psxActive) {
+                fogFactor = (floor(rawFog * 8.0 + 0.5) / 8.0) * (indoorMode ? 0.90 : 0.88);
+            } else {
+                fogFactor = indoorMode
+                    ? smoothstep(fogNear * 1.4, fogFar * 1.5, dist) * 0.72
+                    : smoothstep(75.0, 260.0, dist) * 0.55;
+            }
             lit = mix(lit, horizonColor, fogFactor);
             if (psxActive) {
                 lit = applyPsxDitherAndQuantize(lit, gl_FragCoord.xy, ubo.psxParams.w, quantize15Bit);

@@ -7,10 +7,12 @@
 
 #include <cstdint>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
 class Context;
+struct FbxModel;
 
 /**
  * @brief GPU-resident indexed triangle mesh backed by device-local VMA vertex and index buffers.
@@ -97,6 +99,20 @@ public:
         const glm::vec3& defaultColor = {1.0f, 1.0f, 1.0f});
 
     /**
+     * @brief Loads an Autodesk .fbx file via ufbx, centering XZ, grounding minY to 0, and splitting submeshes by material name.
+     */
+    [[nodiscard]] static FbxModel loadFbxModelCentered(
+        const Context& context,
+        std::string_view fbxPath,
+        float scale = 1.0f,
+        const glm::vec3& defaultColor = {1.0f, 1.0f, 1.0f});
+
+    /**
+     * @brief Generates a stylized low-poly emissive candle flame diamond.
+     */
+    [[nodiscard]] static Mesh createCandleFlame(const Context& context);
+
+    /**
      * @brief Generates a multi-part low-poly stone sanctuary ruin (plinth, columns, lintel archway, and rune obelisk).
      */
     [[nodiscard]] static Mesh createStoneRuins(const Context& context);
@@ -124,4 +140,28 @@ private:
     Buffer m_indexBuffer;
     uint32_t m_vertexCount{0};
     uint32_t m_indexCount{0};
+};
+
+/**
+ * @brief Single material-bucket submesh extracted from an FBX file.
+ */
+struct FbxSubMesh {
+    Mesh mesh;
+    std::string materialName;
+};
+
+/**
+ * @brief Centered multi-material FBX model holding per-material GPU submeshes and scaled dimensions.
+ */
+struct FbxModel {
+    std::vector<FbxSubMesh> parts;
+    glm::vec3 size{0.0f};
+
+    void cleanup() noexcept {
+        for (auto& part : parts) {
+            part.mesh.cleanup();
+        }
+        parts.clear();
+        size = glm::vec3(0.0f);
+    }
 };

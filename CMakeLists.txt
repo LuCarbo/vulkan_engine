@@ -183,6 +183,8 @@ set(SOURCES
     src/scene/Camera.cpp
     src/scene/Mesh.hpp
     src/scene/Mesh.cpp
+    src/scene/DungeonScene.hpp
+    src/scene/DungeonScene.cpp
 )
 
 # Eseguibile principale

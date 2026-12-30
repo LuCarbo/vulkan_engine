@@ -5,8 +5,6 @@
 
 namespace {
 
-constexpr float ORBIT_MIN_DISTANCE = 12.0f;
-constexpr float ORBIT_MAX_DISTANCE = 175.0f;
 constexpr float ORBIT_MIN_PITCH = -15.0f;
 constexpr float ORBIT_MAX_PITCH = 80.0f;
 constexpr float FLY_MAX_PITCH = 89.0f;
@@ -71,6 +69,29 @@ void Camera::update(GLFWwindow* window, float deltaTime) {
     }
 }
 
+void Camera::applyPreset(const CameraPreset& preset) noexcept {
+    m_mode = preset.mode;
+    m_target = preset.target;
+    m_orbitMinDistance = std::max(preset.orbitMinDistance, 0.5f);
+    m_orbitMaxDistance = std::max(preset.orbitMaxDistance, m_orbitMinDistance + 0.5f);
+    m_orbitDistance = std::clamp(preset.orbitDistance, m_orbitMinDistance, m_orbitMaxDistance);
+    m_orbitPitch = std::clamp(preset.orbitPitch, ORBIT_MIN_PITCH, ORBIT_MAX_PITCH);
+    m_orbitYaw = wrapDegrees(preset.orbitYaw);
+    m_orbitZoomSpeed = std::max(preset.orbitZoomSpeed, 1.0f);
+
+    m_flyYaw = wrapDegrees(preset.flyYaw);
+    m_flyPitch = std::clamp(preset.flyPitch, -FLY_MAX_PITCH, FLY_MAX_PITCH);
+    m_flySpeed = std::max(preset.flySpeed, 1.0f);
+    m_firstMouse = true;
+
+    if (m_mode == CameraMode::Orbit) {
+        updateOrbitVectors();
+    } else {
+        m_position = preset.flyPosition;
+        updateFlyVectors();
+    }
+}
+
 void Camera::setMode(CameraMode mode) noexcept {
     if (m_mode == mode) {
         return;
@@ -91,7 +112,7 @@ void Camera::setMode(CameraMode mode) noexcept {
         // Re-anchor spherical Orbit parameters around m_target from the current Fly position.
         const glm::vec3 offset = m_position - m_target;
         const float dist = glm::length(offset);
-        m_orbitDistance = std::clamp(dist, ORBIT_MIN_DISTANCE, ORBIT_MAX_DISTANCE);
+        m_orbitDistance = std::clamp(dist, m_orbitMinDistance, m_orbitMaxDistance);
 
         if (dist > 1e-4f) {
             const glm::vec3 dir = offset / dist;
@@ -146,7 +167,7 @@ void Camera::updateOrbit(GLFWwindow* window, float deltaTime, bool rmbPressed,
 
     constexpr float yawSpeed = 55.0f;
     constexpr float pitchSpeed = 40.0f;
-    constexpr float zoomSpeed = 28.0f;
+    const float zoomSpeed = m_orbitZoomSpeed;
 
     if (keyLeft)  { m_orbitYaw -= yawSpeed * deltaTime; }
     if (keyRight) { m_orbitYaw += yawSpeed * deltaTime; }
@@ -161,7 +182,7 @@ void Camera::updateOrbit(GLFWwindow* window, float deltaTime, bool rmbPressed,
 
     m_orbitYaw = wrapDegrees(m_orbitYaw);
     m_orbitPitch = std::clamp(m_orbitPitch, ORBIT_MIN_PITCH, ORBIT_MAX_PITCH);
-    m_orbitDistance = std::clamp(m_orbitDistance, ORBIT_MIN_DISTANCE, ORBIT_MAX_DISTANCE);
+    m_orbitDistance = std::clamp(m_orbitDistance, m_orbitMinDistance, m_orbitMaxDistance);
 
     updateOrbitVectors();
 }
@@ -190,7 +211,7 @@ void Camera::updateFly(GLFWwindow* window, float deltaTime, bool rmbPressed,
 
     if (glm::dot(moveDir, moveDir) > 1e-6f) {
         const bool fast = (glfwGetKey(window, GLFW_KEY_LEFT_CONTROL) == GLFW_PRESS);
-        const float speed = fast ? 44.0f : 22.0f;
+        const float speed = fast ? (m_flySpeed * 2.0f) : m_flySpeed;
         m_position += glm::normalize(moveDir) * (speed * deltaTime);
     }
 }

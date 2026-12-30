@@ -33,7 +33,8 @@ Renderer::Renderer(const Context& context, Window& window, Swapchain& swapchain,
     createQueryPools();
     createShadowResources();
     createPsxResources({ 320, 240 });
-    createSceneResources();
+    createBaseSceneResources();
+    switchScene(m_inspectorState.activeScene, false);
 
     m_imguiLayer = std::make_unique<ImGuiLayer>(
         m_context,
@@ -55,7 +56,7 @@ Renderer::Renderer(const Context& context, Window& window, Swapchain& swapchain,
     std::cout << "[OK] Renderer 3D Low-Poly inizializzato (Frames in Flight: " << MAX_FRAMES_IN_FLIGHT
               << ", Shadow Map: " << SHADOW_MAP_DIM << "x" << SHADOW_MAP_DIM
               << ", ImGui Dynamic Rendering)." << std::endl;
-    std::cout << "[CONTROLLI] 1-4: Debug View | F: Wireframe | C: Orbit/Fly | P: PSX Mode | WASD+RMB: Muovi Camera" << std::endl;
+    std::cout << "[CONTROLLI] 1-4: Debug View | F: Wireframe | C: Orbit/Fly | P: PSX Mode | M: Cambia Scena | WASD+RMB: Muovi Camera" << std::endl;
 }
 
 Renderer::~Renderer() {
@@ -66,23 +67,7 @@ Renderer::~Renderer() {
         m_imguiLayer.reset();
     }
 
-    for (auto& natureMesh : m_natureMeshes) {
-        natureMesh.cleanup();
-    }
-    m_natureMeshes.clear();
-
-    m_pillarMesh.cleanup();
-    m_sanctuaryMesh.cleanup();
-    m_rockMesh.cleanup();
-    m_waterMesh.cleanup();
-    m_terrainMesh.cleanup();
-    m_skyDomeMesh.cleanup();
-
-    if (m_foliageSampler != VK_NULL_HANDLE) {
-        vkDestroySampler(m_context.getDevice(), m_foliageSampler, nullptr);
-        m_foliageSampler = VK_NULL_HANDLE;
-    }
-    m_foliageTextureArray.cleanup();
+    unloadActiveScene();
 
     for (auto& ubo : m_uboBuffers) {
         ubo.cleanup();
@@ -459,9 +444,7 @@ void Renderer::loadNatureAssets() {
     );
 }
 
-void Renderer::createSceneResources() {
-    loadNatureAssets();
-
+void Renderer::createBaseSceneResources() {
     for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
         const std::string uboName = "Frame UBO Buffer " + std::to_string(i);
         m_uboBuffers[i] = Buffer(
@@ -516,62 +499,75 @@ void Renderer::createSceneResources() {
         if (vkAllocateDescriptorSets(m_context.getDevice(), &shadowAllocInfo, m_fallbackShadowDescriptorSets.data()) != VK_SUCCESS) {
             throw std::runtime_error("Impossibile allocare i Descriptor Set Shadow di fallback!");
         }
-
-        for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
-            VkDescriptorBufferInfo bufferInfo{};
-            bufferInfo.buffer = m_uboBuffers[i].getHandle();
-            bufferInfo.offset = 0;
-            bufferInfo.range = sizeof(FrameUBO);
-
-            VkDescriptorImageInfo shadowImageInfo{};
-            shadowImageInfo.sampler = m_shadowSampler;
-            shadowImageInfo.imageView = m_shadowMapImage.getView();
-            shadowImageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-
-            VkDescriptorImageInfo foliageImageInfo{};
-            foliageImageInfo.sampler = m_foliageSampler;
-            foliageImageInfo.imageView = m_foliageTextureArray.getView();
-            foliageImageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-
-            std::array<VkWriteDescriptorSet, 5> writes{};
-            writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[0].dstSet = m_fallbackDescriptorSets[i];
-            writes[0].dstBinding = 0;
-            writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-            writes[0].descriptorCount = 1;
-            writes[0].pBufferInfo = &bufferInfo;
-
-            writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[1].dstSet = m_fallbackDescriptorSets[i];
-            writes[1].dstBinding = 1;
-            writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            writes[1].descriptorCount = 1;
-            writes[1].pImageInfo = &shadowImageInfo;
-
-            writes[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[2].dstSet = m_fallbackDescriptorSets[i];
-            writes[2].dstBinding = 2;
-            writes[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            writes[2].descriptorCount = 1;
-            writes[2].pImageInfo = &foliageImageInfo;
-
-            writes[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[3].dstSet = m_fallbackShadowDescriptorSets[i];
-            writes[3].dstBinding = 0;
-            writes[3].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-            writes[3].descriptorCount = 1;
-            writes[3].pBufferInfo = &bufferInfo;
-
-            writes[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[4].dstSet = m_fallbackShadowDescriptorSets[i];
-            writes[4].dstBinding = 2;
-            writes[4].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            writes[4].descriptorCount = 1;
-            writes[4].pImageInfo = &foliageImageInfo;
-
-            vkUpdateDescriptorSets(m_context.getDevice(), static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
-        }
     }
+}
+
+void Renderer::updateFallbackDescriptorSets() {
+    if (m_context.hasPushDescriptors() || m_fallbackDescriptorPool == VK_NULL_HANDLE) {
+        return;
+    }
+
+    const VkSampler activeSampler = getActiveTextureSampler();
+    const VkImageView activeView = getActiveTextureView();
+
+    for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
+        VkDescriptorBufferInfo bufferInfo{};
+        bufferInfo.buffer = m_uboBuffers[i].getHandle();
+        bufferInfo.offset = 0;
+        bufferInfo.range = sizeof(FrameUBO);
+
+        VkDescriptorImageInfo shadowImageInfo{};
+        shadowImageInfo.sampler = m_shadowSampler;
+        shadowImageInfo.imageView = m_shadowMapImage.getView();
+        shadowImageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+        VkDescriptorImageInfo sceneTexImageInfo{};
+        sceneTexImageInfo.sampler = activeSampler;
+        sceneTexImageInfo.imageView = activeView;
+        sceneTexImageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+        std::array<VkWriteDescriptorSet, 5> writes{};
+        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[0].dstSet = m_fallbackDescriptorSets[i];
+        writes[0].dstBinding = 0;
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        writes[0].descriptorCount = 1;
+        writes[0].pBufferInfo = &bufferInfo;
+
+        writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[1].dstSet = m_fallbackDescriptorSets[i];
+        writes[1].dstBinding = 1;
+        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[1].descriptorCount = 1;
+        writes[1].pImageInfo = &shadowImageInfo;
+
+        writes[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[2].dstSet = m_fallbackDescriptorSets[i];
+        writes[2].dstBinding = 2;
+        writes[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[2].descriptorCount = 1;
+        writes[2].pImageInfo = &sceneTexImageInfo;
+
+        writes[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[3].dstSet = m_fallbackShadowDescriptorSets[i];
+        writes[3].dstBinding = 0;
+        writes[3].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        writes[3].descriptorCount = 1;
+        writes[3].pBufferInfo = &bufferInfo;
+
+        writes[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[4].dstSet = m_fallbackShadowDescriptorSets[i];
+        writes[4].dstBinding = 2;
+        writes[4].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[4].descriptorCount = 1;
+        writes[4].pImageInfo = &sceneTexImageInfo;
+
+        vkUpdateDescriptorSets(m_context.getDevice(), static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    }
+}
+
+void Renderer::loadLakeSanctuaryScene() {
+    loadNatureAssets();
 
     m_skyDomeMesh = Mesh::createSkyDome(m_context, 350.0f);
     m_terrainMesh = Mesh::createTerrain(m_context, 150, 120.0f);
@@ -581,6 +577,108 @@ void Renderer::createSceneResources() {
     m_pillarMesh = Mesh::createRuinedPillar(m_context);
 
     populateProps();
+}
+
+void Renderer::unloadActiveScene() noexcept {
+    if (m_dungeonScene) {
+        m_dungeonScene->cleanup();
+        m_dungeonScene.reset();
+    }
+
+    m_propInstances.clear();
+    for (auto& natureMesh : m_natureMeshes) {
+        natureMesh.cleanup();
+    }
+    m_natureMeshes.clear();
+
+    m_pillarMesh.cleanup();
+    m_sanctuaryMesh.cleanup();
+    m_rockMesh.cleanup();
+    m_waterMesh.cleanup();
+    m_terrainMesh.cleanup();
+    m_skyDomeMesh.cleanup();
+
+    if (m_foliageSampler != VK_NULL_HANDLE) {
+        vkDestroySampler(m_context.getDevice(), m_foliageSampler, nullptr);
+        m_foliageSampler = VK_NULL_HANDLE;
+    }
+    m_foliageTextureArray.cleanup();
+}
+
+void Renderer::switchScene(SceneId targetScene, bool waitDeviceIdle) {
+    if (waitDeviceIdle) {
+        m_context.waitIdle();
+    }
+
+    unloadActiveScene();
+    m_activeScene = targetScene;
+    m_inspectorState.activeScene = targetScene;
+
+    if (targetScene == SceneId::PsxDungeon) {
+        m_dungeonScene = std::make_unique<DungeonScene>(m_context);
+
+        m_inspectorState.sunAzimuthDeg = 28.0f;
+        m_inspectorState.sunElevationDeg = 64.0f;
+        m_inspectorState.sunIntensity = 1.15f;
+        m_inspectorState.ambientStrength = 0.42f;
+        m_inspectorState.torchIntensity = 1.35f;
+        m_inspectorState.psxFogFar = 34.0f;
+
+        CameraPreset dungeonCam{};
+        dungeonCam.mode = CameraMode::Fly;
+        dungeonCam.target = { 0.0f, 2.2f, -1.0f };
+        dungeonCam.orbitDistance = 3.8f;
+        dungeonCam.orbitPitch = 10.0f;
+        dungeonCam.orbitYaw = 72.0f;
+        dungeonCam.orbitMinDistance = 1.8f;
+        dungeonCam.orbitMaxDistance = 7.2f;
+        dungeonCam.orbitZoomSpeed = 6.0f;
+        dungeonCam.flyPosition = { 0.0f, 2.35f, 6.85f };
+        dungeonCam.flyYaw = -90.0f;
+        dungeonCam.flyPitch = -4.0f;
+        dungeonCam.flySpeed = 6.5f;
+        m_camera.applyPreset(dungeonCam);
+    } else {
+        loadLakeSanctuaryScene();
+
+        m_inspectorState.sunAzimuthDeg = 42.0f;
+        m_inspectorState.sunElevationDeg = 48.0f;
+        m_inspectorState.sunIntensity = 1.85f;
+        m_inspectorState.ambientStrength = 0.55f;
+        m_inspectorState.psxFogFar = 125.0f;
+
+        CameraPreset lakeCam{};
+        lakeCam.mode = CameraMode::Orbit;
+        lakeCam.target = { 0.0f, 2.5f, 0.0f };
+        lakeCam.orbitDistance = 56.0f;
+        lakeCam.orbitPitch = 24.0f;
+        lakeCam.orbitYaw = 35.0f;
+        lakeCam.orbitMinDistance = 12.0f;
+        lakeCam.orbitMaxDistance = 175.0f;
+        lakeCam.orbitZoomSpeed = 28.0f;
+        lakeCam.flyPosition = { 26.0f, 16.0f, 36.0f };
+        lakeCam.flyYaw = -125.0f;
+        lakeCam.flyPitch = -20.0f;
+        lakeCam.flySpeed = 22.0f;
+        m_camera.applyPreset(lakeCam);
+    }
+
+    m_inspectorState.cameraMode = m_camera.getMode();
+    updateFallbackDescriptorSets();
+}
+
+VkImageView Renderer::getActiveTextureView() const noexcept {
+    if (m_activeScene == SceneId::PsxDungeon && m_dungeonScene) {
+        return m_dungeonScene->getTextureView();
+    }
+    return m_foliageTextureArray.getView();
+}
+
+VkSampler Renderer::getActiveTextureSampler() const noexcept {
+    if (m_activeScene == SceneId::PsxDungeon && m_dungeonScene) {
+        return m_dungeonScene->getSampler();
+    }
+    return m_foliageSampler;
 }
 
 uint32_t Renderer::drawPropMesh(VkCommandBuffer cmd, const PropInstance& prop) const noexcept {
@@ -859,6 +957,7 @@ void Renderer::processInput() {
         m_keyFPressed = (glfwGetKey(handle, GLFW_KEY_F) == GLFW_PRESS);
         m_keyCPressed = (glfwGetKey(handle, GLFW_KEY_C) == GLFW_PRESS);
         m_keyPPressed = (glfwGetKey(handle, GLFW_KEY_P) == GLFW_PRESS);
+        m_keyMPressed = (glfwGetKey(handle, GLFW_KEY_M) == GLFW_PRESS);
         return;
     }
 
@@ -885,6 +984,14 @@ void Renderer::processInput() {
         m_inspectorState.psxEnabled = !m_inspectorState.psxEnabled;
     }
     m_keyPPressed = pPressed;
+
+    const bool mPressed = (glfwGetKey(handle, GLFW_KEY_M) == GLFW_PRESS);
+    if (mPressed && !m_keyMPressed) {
+        m_inspectorState.activeScene = (m_inspectorState.activeScene == SceneId::PsxDungeon)
+            ? SceneId::LakeSanctuary
+            : SceneId::PsxDungeon;
+    }
+    m_keyMPressed = mPressed;
 }
 
 void Renderer::readTimestampQueries(uint32_t frameIndex) {
@@ -998,13 +1105,17 @@ void Renderer::updateFrameUBO(float elapsedTime) {
         std::cos(elevRad) * std::sin(azimRad)
     ));
 
-    const glm::vec3 lightPos = sunDir * 105.0f;
+    const bool isDungeon = (m_activeScene == SceneId::PsxDungeon);
+    const glm::vec3 lightPos = isDungeon ? (sunDir * 24.0f) : (sunDir * 105.0f);
+    const glm::vec3 lightTarget = isDungeon ? glm::vec3(0.0f, 2.0f, 0.0f) : glm::vec3(0.0f, 1.5f, 0.0f);
     const glm::mat4 lightView = glm::lookAt(
         lightPos,
-        glm::vec3(0.0f, 1.5f, 0.0f),
+        lightTarget,
         glm::vec3(0.0f, 1.0f, 0.0f)
     );
-    glm::mat4 lightProj = glm::ortho(-72.0f, 72.0f, -72.0f, 72.0f, 10.0f, 210.0f);
+    glm::mat4 lightProj = isDungeon
+        ? glm::ortho(-14.0f, 14.0f, -14.0f, 14.0f, 2.0f, 52.0f)
+        : glm::ortho(-72.0f, 72.0f, -72.0f, 72.0f, 10.0f, 210.0f);
     lightProj[1][1] *= -1.0f;
 
     const VkExtent2D renderExtent = resolvePsxExtent();
@@ -1015,7 +1126,9 @@ void Renderer::updateFrameUBO(float elapsedTime) {
     ubo.viewProj = ubo.proj * ubo.view;
     ubo.lightSpaceMatrix = lightProj * lightView;
     ubo.sunDirectionIntensity = glm::vec4(sunDir, m_inspectorState.sunIntensity);
-    ubo.sunColorAmbient = glm::vec4(1.0f, 0.95f, 0.86f, m_inspectorState.ambientStrength);
+    ubo.sunColorAmbient = isDungeon
+        ? glm::vec4(0.62f, 0.74f, 0.98f, m_inspectorState.ambientStrength)
+        : glm::vec4(1.0f, 0.95f, 0.86f, m_inspectorState.ambientStrength);
     ubo.cameraPosTime = glm::vec4(m_camera.getPosition(), elapsedTime);
     ubo.waterParams = glm::vec4(m_inspectorState.waterWaveSpeed, m_inspectorState.waterWaveHeight, -0.25f, 0.0f);
     ubo.psxParams = glm::vec4(
@@ -1026,10 +1139,17 @@ void Renderer::updateFrameUBO(float elapsedTime) {
     );
     ubo.psxConfig = glm::vec4(
         m_inspectorState.psxVertexSnap,
-        m_inspectorState.psxAffineWarping ? 1.0f : 0.0f,
+        0.0f,
         m_inspectorState.psx15BitColor ? 1.0f : 0.0f,
         m_inspectorState.psxFogFar
     );
+    ubo.fogColorIndoor = isDungeon
+        ? glm::vec4(0.032f, 0.028f, 0.045f, 1.0f)
+        : glm::vec4(0.72f, 0.85f, 0.98f, 0.0f);
+
+    if (isDungeon && m_dungeonScene) {
+        m_dungeonScene->fillPointLights(ubo, elapsedTime, m_inspectorState.torchIntensity);
+    }
 
     m_uboBuffers[m_currentFrame].upload(&ubo, sizeof(ubo), 0);
 }
@@ -1125,10 +1245,15 @@ void Renderer::renderFrame() {
     if (m_imguiLayer) {
         m_imguiLayer->beginFrame();
         m_imguiLayer->drawBackendInspector(m_inspectorState);
-        m_camera.setMode(m_inspectorState.cameraMode);
         if (!m_context.hasNonSolidFill()) {
             m_inspectorState.wireframe = false;
         }
+    }
+
+    if (m_inspectorState.activeScene != m_activeScene) {
+        switchScene(m_inspectorState.activeScene, true);
+    } else if (m_imguiLayer) {
+        m_camera.setMode(m_inspectorState.cameraMode);
     }
 
     if (m_inspectorState.psxEnabled && m_inspectorState.psxResolutionPreset != 3) {
@@ -1224,8 +1349,8 @@ void Renderer::renderFrame() {
             bufferInfo.range = sizeof(FrameUBO);
 
             VkDescriptorImageInfo foliageImageInfo{};
-            foliageImageInfo.sampler = m_foliageSampler;
-            foliageImageInfo.imageView = m_foliageTextureArray.getView();
+            foliageImageInfo.sampler = getActiveTextureSampler();
+            foliageImageInfo.imageView = getActiveTextureView();
             foliageImageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
             std::array<VkWriteDescriptorSet, 2> descriptorWrites{};
@@ -1266,27 +1391,20 @@ void Renderer::renderFrame() {
             );
         }
 
-        PushConstants pc{};
-        pc.model = glm::mat4(1.0f);
-        pc.debugView = m_inspectorState.debugView;
-        pc.materialType = 0;
-        pc.textureIndex = 0;
-        vkCmdPushConstants(
-            cmd,
-            m_shadowPipeline.getLayout(),
-            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-            0,
-            sizeof(PushConstants),
-            &pc
-        );
-        m_terrainMesh.bindAndDraw(cmd);
-        ++frameDrawCalls;
-        frameTriangles += m_terrainMesh.getTriangleCount();
-
-        for (const auto& prop : m_propInstances) {
-            pc.model = prop.model;
-            pc.materialType = (prop.type == PropType::NatureFoliage) ? 3 : 0;
-            pc.textureIndex = prop.assetIndex;
+        if (m_activeScene == SceneId::PsxDungeon && m_dungeonScene) {
+            m_dungeonScene->drawShadowPass(
+                cmd,
+                m_shadowPipeline.getLayout(),
+                m_inspectorState.debugView,
+                frameDrawCalls,
+                frameTriangles
+            );
+        } else {
+            PushConstants pc{};
+            pc.model = glm::mat4(1.0f);
+            pc.debugView = m_inspectorState.debugView;
+            pc.materialType = 0;
+            pc.textureIndex = 0;
             vkCmdPushConstants(
                 cmd,
                 m_shadowPipeline.getLayout(),
@@ -1295,8 +1413,25 @@ void Renderer::renderFrame() {
                 sizeof(PushConstants),
                 &pc
             );
-            frameTriangles += drawPropMesh(cmd, prop);
+            m_terrainMesh.bindAndDraw(cmd);
             ++frameDrawCalls;
+            frameTriangles += m_terrainMesh.getTriangleCount();
+
+            for (const auto& prop : m_propInstances) {
+                pc.model = prop.model;
+                pc.materialType = (prop.type == PropType::NatureFoliage) ? 3 : 0;
+                pc.textureIndex = prop.assetIndex;
+                vkCmdPushConstants(
+                    cmd,
+                    m_shadowPipeline.getLayout(),
+                    VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                    0,
+                    sizeof(PushConstants),
+                    &pc
+                );
+                frameTriangles += drawPropMesh(cmd, prop);
+                ++frameDrawCalls;
+            }
         }
 
         vkCmdEndRendering(cmd);
@@ -1360,7 +1495,9 @@ void Renderer::renderFrame() {
             VK_IMAGE_ASPECT_DEPTH_BIT
         );
 
-        VkClearValue clearColor = {{{ 0.08f, 0.12f, 0.20f, 1.0f }}};
+        VkClearValue clearColor = (m_activeScene == SceneId::PsxDungeon)
+            ? VkClearValue{{{ 0.024f, 0.021f, 0.034f, 1.0f }}}
+            : VkClearValue{{{ 0.08f, 0.12f, 0.20f, 1.0f }}};
 
         VkRenderingAttachmentInfo colorAttachment{};
         colorAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -1415,8 +1552,8 @@ void Renderer::renderFrame() {
             imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
             VkDescriptorImageInfo foliageImageInfo{};
-            foliageImageInfo.sampler = m_foliageSampler;
-            foliageImageInfo.imageView = m_foliageTextureArray.getView();
+            foliageImageInfo.sampler = getActiveTextureSampler();
+            foliageImageInfo.imageView = getActiveTextureView();
             foliageImageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
             std::array<VkWriteDescriptorSet, 3> descriptorWrites{};
@@ -1465,47 +1602,24 @@ void Renderer::renderFrame() {
             );
         }
 
-        // Sky Dome (sempre solid)
-        m_pipeline.bind(cmd, false);
-        PushConstants pc{};
-        pc.model = glm::translate(glm::mat4(1.0f), m_camera.getPosition());
-        pc.debugView = m_inspectorState.debugView;
-        pc.materialType = 2;
-        pc.textureIndex = 0;
-        vkCmdPushConstants(
-            cmd,
-            m_pipeline.getLayout(),
-            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-            0,
-            sizeof(PushConstants),
-            &pc
-        );
-        m_skyDomeMesh.bindAndDraw(cmd);
-        ++frameDrawCalls;
-        frameTriangles += m_skyDomeMesh.getTriangleCount();
-
-        // Scena Low-Poly (Fill o Wireframe)
-        m_pipeline.bind(cmd, m_inspectorState.wireframe);
-
-        pc.model = glm::mat4(1.0f);
-        pc.materialType = 0;
-        pc.textureIndex = 0;
-        vkCmdPushConstants(
-            cmd,
-            m_pipeline.getLayout(),
-            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-            0,
-            sizeof(PushConstants),
-            &pc
-        );
-        m_terrainMesh.bindAndDraw(cmd);
-        ++frameDrawCalls;
-        frameTriangles += m_terrainMesh.getTriangleCount();
-
-        for (const auto& prop : m_propInstances) {
-            pc.model = prop.model;
-            pc.materialType = (prop.type == PropType::NatureFoliage) ? 3 : 0;
-            pc.textureIndex = prop.assetIndex;
+        if (m_activeScene == SceneId::PsxDungeon && m_dungeonScene) {
+            m_pipeline.bind(cmd, m_inspectorState.wireframe);
+            m_dungeonScene->drawMainPass(
+                cmd,
+                m_pipeline.getLayout(),
+                m_inspectorState.debugView,
+                elapsedTime,
+                frameDrawCalls,
+                frameTriangles
+            );
+        } else {
+            // Sky Dome (sempre solid)
+            m_pipeline.bind(cmd, false);
+            PushConstants pc{};
+            pc.model = glm::translate(glm::mat4(1.0f), m_camera.getPosition());
+            pc.debugView = m_inspectorState.debugView;
+            pc.materialType = 2;
+            pc.textureIndex = 0;
             vkCmdPushConstants(
                 cmd,
                 m_pipeline.getLayout(),
@@ -1514,24 +1628,59 @@ void Renderer::renderFrame() {
                 sizeof(PushConstants),
                 &pc
             );
-            frameTriangles += drawPropMesh(cmd, prop);
+            m_skyDomeMesh.bindAndDraw(cmd);
             ++frameDrawCalls;
-        }
+            frameTriangles += m_skyDomeMesh.getTriangleCount();
 
-        pc.model = glm::mat4(1.0f);
-        pc.materialType = 1;
-        pc.textureIndex = 0;
-        vkCmdPushConstants(
-            cmd,
-            m_pipeline.getLayout(),
-            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-            0,
-            sizeof(PushConstants),
-            &pc
-        );
-        m_waterMesh.bindAndDraw(cmd);
-        ++frameDrawCalls;
-        frameTriangles += m_waterMesh.getTriangleCount();
+            // Scena Low-Poly (Fill o Wireframe)
+            m_pipeline.bind(cmd, m_inspectorState.wireframe);
+
+            pc.model = glm::mat4(1.0f);
+            pc.materialType = 0;
+            pc.textureIndex = 0;
+            vkCmdPushConstants(
+                cmd,
+                m_pipeline.getLayout(),
+                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                0,
+                sizeof(PushConstants),
+                &pc
+            );
+            m_terrainMesh.bindAndDraw(cmd);
+            ++frameDrawCalls;
+            frameTriangles += m_terrainMesh.getTriangleCount();
+
+            for (const auto& prop : m_propInstances) {
+                pc.model = prop.model;
+                pc.materialType = (prop.type == PropType::NatureFoliage) ? 3 : 0;
+                pc.textureIndex = prop.assetIndex;
+                vkCmdPushConstants(
+                    cmd,
+                    m_pipeline.getLayout(),
+                    VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                    0,
+                    sizeof(PushConstants),
+                    &pc
+                );
+                frameTriangles += drawPropMesh(cmd, prop);
+                ++frameDrawCalls;
+            }
+
+            pc.model = glm::mat4(1.0f);
+            pc.materialType = 1;
+            pc.textureIndex = 0;
+            vkCmdPushConstants(
+                cmd,
+                m_pipeline.getLayout(),
+                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                0,
+                sizeof(PushConstants),
+                &pc
+            );
+            m_waterMesh.bindAndDraw(cmd);
+            ++frameDrawCalls;
+            frameTriangles += m_waterMesh.getTriangleCount();
+        }
 
         if (!useOffscreenPsx) {
             // Renderizzazione Dear ImGui Overlay dentro la Dynamic Rendering pass principale

@@ -14,13 +14,16 @@ layout(set = 0, binding = 0) uniform FrameUBO {
     vec4 cameraPosTime;         // xyz = camera world pos, w = elapsed time (s)
     vec4 waterParams;           // x = waveSpeed, y = waveHeight, z = waterLevel, w = reserved
     vec4 psxParams;             // x = enabled, y = internalWidth, z = internalHeight, w = ditherStrength
-    vec4 psxConfig;             // x = vertexSnapStrength, y = affineWarping, z = color15Bit, w = fogFar
+    vec4 psxConfig;             // x = vertexSnapStrength, y = reserved, z = color15Bit, w = fogFar
+    vec4 fogColorIndoor;        // rgb = fog/horizon color, w = indoorMode (0=outdoor, 1=dungeon)
+    vec4 pointLightPosRadius[8];
+    vec4 pointLightColorIntensity[8];
 } ubo;
 
 layout(push_constant) uniform PushConstants {
     mat4 model;
     int debugView;
-    int materialType; // 0 = Solid Terrain/Prop, 1 = Animated Water, 2 = Skybox Dome, 3 = Alpha-Cutout Foliage
+    int materialType; // 0=Solid, 1=Water, 2=Skybox, 3=FoliageCutout, 4=TexturedOpaque, 5=TexturedCutout, 6=EmissiveFlame
     int textureIndex;
     float pad1;
 } pc;

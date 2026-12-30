@@ -13,7 +13,7 @@ layout(push_constant) uniform PushConstants {
 } pc;
 
 void main() {
-    if (pc.materialType == 3) {
+    if (pc.materialType == 3 || pc.materialType == 5) {
         float alpha = texture(foliageTextures, vec3(fragUV, float(pc.textureIndex))).a;
         if (alpha < 0.45) {
             discard;

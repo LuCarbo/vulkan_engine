@@ -5,6 +5,7 @@
 #include "core/ImGuiLayer.hpp"
 #include "core/Pipeline.hpp"
 #include "scene/Camera.hpp"
+#include "scene/DungeonScene.hpp"
 #include "scene/Mesh.hpp"
 
 #include <vulkan/vulkan.h>
@@ -95,7 +96,8 @@ private:
     std::array<VkDescriptorSet, MAX_FRAMES_IN_FLIGHT> m_fallbackDescriptorSets{};
     std::array<VkDescriptorSet, MAX_FRAMES_IN_FLIGHT> m_fallbackShadowDescriptorSets{};
 
-    // Scena 3D Low-Poly
+    // Scena 3D Attiva (Lake Sanctuary o PSX Dungeon)
+    SceneId m_activeScene{SceneId::PsxDungeon};
     Camera m_camera{55.0f, 0.2f, 600.0f};
     Mesh m_skyDomeMesh;
     Mesh m_terrainMesh;
@@ -107,6 +109,7 @@ private:
     Image m_foliageTextureArray;
     VkSampler m_foliageSampler{VK_NULL_HANDLE};
     std::vector<PropInstance> m_propInstances;
+    std::unique_ptr<DungeonScene> m_dungeonScene;
 
     // Dear ImGui Telemetry & Inspector
     std::unique_ptr<ImGuiLayer> m_imguiLayer;
@@ -126,6 +129,7 @@ private:
     bool m_keyFPressed{false};
     bool m_keyCPressed{false};
     bool m_keyPPressed{false};
+    bool m_keyMPressed{false};
 
     uint32_t m_currentFrame{0};
 
@@ -137,8 +141,14 @@ private:
     void createShadowResources();
     void createPsxResources(VkExtent2D extent);
     [[nodiscard]] VkExtent2D resolvePsxExtent() const noexcept;
+    void createBaseSceneResources();
+    void updateFallbackDescriptorSets();
     void loadNatureAssets();
-    void createSceneResources();
+    void loadLakeSanctuaryScene();
+    void unloadActiveScene() noexcept;
+    void switchScene(SceneId targetScene, bool waitDeviceIdle = true);
+    [[nodiscard]] VkImageView getActiveTextureView() const noexcept;
+    [[nodiscard]] VkSampler getActiveTextureSampler() const noexcept;
     void populateProps();
     [[nodiscard]] uint32_t drawPropMesh(VkCommandBuffer cmd, const PropInstance& prop) const noexcept;
     void processInput();

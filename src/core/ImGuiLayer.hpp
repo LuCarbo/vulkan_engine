@@ -10,9 +10,20 @@ class Context;
 class Window;
 
 /**
+ * @brief Selectable active 3D scene loaded by the Renderer.
+ */
+enum class SceneId : int32_t {
+    LakeSanctuary = 0,
+    PsxDungeon = 1
+};
+
+/**
  * @brief Telemetry snapshot and interactive parameters exposed by the Vulkan Backend Inspector UI.
  */
 struct InspectorState {
+    // Active Scene Selection
+    SceneId activeScene{SceneId::PsxDungeon};
+
     // Hardware & Swapchain info
     const char* deviceName{"Unknown GPU"};
     uint32_t apiVersion{VK_API_VERSION_1_4};
@@ -42,13 +53,14 @@ struct InspectorState {
     uint32_t totalBlocks{0};
 
     // Interactive Controls
-    float sunAzimuthDeg{42.0f};
-    float sunElevationDeg{48.0f};
-    float sunIntensity{1.85f};
-    float ambientStrength{0.55f};
+    float sunAzimuthDeg{28.0f};
+    float sunElevationDeg{64.0f};
+    float sunIntensity{1.15f};
+    float ambientStrength{0.42f};
+    float torchIntensity{1.35f};
     float waterWaveSpeed{1.60f};
     float waterWaveHeight{0.14f};
-    CameraMode cameraMode{CameraMode::Orbit};
+    CameraMode cameraMode{CameraMode::Fly};
     bool wireframe{false};
     int32_t debugView{0};
 
@@ -56,10 +68,9 @@ struct InspectorState {
     bool psxEnabled{true};
     int32_t psxResolutionPreset{1}; // 0 = 256x224, 1 = 320x240, 2 = 512x384, 3 = Native
     float psxVertexSnap{1.0f};
-    bool psxAffineWarping{true};
     bool psx15BitColor{true};
     float psxDitherStrength{1.0f};
-    float psxFogFar{125.0f};
+    float psxFogFar{34.0f};
 };
 
 /**
